@@ -97,6 +97,7 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [noticeMsg, setNoticeMsg] = useState('');
   const [stages, setStages] = useState<ProgressStage[]>(() =>
     createInitialStages('mr')
   );
@@ -133,6 +134,7 @@ export default function App() {
     setViewMode('investigate');
     setActiveDossier(null);
     setErrorMsg('');
+    setNoticeMsg('');
     setLiveClues(null);
     setLiveQueries([]);
     setLiveSources([]);
@@ -251,6 +253,7 @@ export default function App() {
         if (job.status === 'completed' && job.dossier) {
           const finished = job.dossier;
           setErrorMsg('');
+          setNoticeMsg('');
           setActiveDossier(finished);
           setHistory((prev) => [
             finished,
@@ -260,6 +263,7 @@ export default function App() {
         }
 
         if (job.status === 'failed') {
+          setNoticeMsg('');
           setErrorMsg(
             job.error ||
               (language === 'mr'
@@ -274,7 +278,7 @@ export default function App() {
         }
 
         if (Array.isArray(job.warnings) && job.warnings.length > 0) {
-          setErrorMsg(job.warnings[0]);
+          setNoticeMsg(job.warnings[0]);
         }
       }
     } catch (err) {
@@ -500,6 +504,15 @@ export default function App() {
 
           {viewMode === 'investigate' && (
             <div className="space-y-8">
+              {noticeMsg && !errorMsg && (
+                <div
+                  role="status"
+                  className="max-w-3xl mx-auto bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-5 py-3.5 text-xs sm:text-sm leading-relaxed"
+                >
+                  {noticeMsg}
+                </div>
+              )}
+
               {errorMsg && (
                 <div
                   role="alert"

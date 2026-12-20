@@ -314,6 +314,358 @@ async function callWithRetry<T>(
   throw lastErr;
 }
 
+// Track brief cooldown when Gemini's built-in google_search tool returns 429
+let googleSearchCooldownUntil = 0;
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanSearchTerm(raw: string): string {
+  return raw
+    .replace(/https?:\/\/\S+/gi, "")
+    .replace(/whatsapp\s*channel/gi, "")
+    .replace(/व्हाट्सअ‍ॅप\s*चॅनेल|व्हॉट्सअॅप\s*चॅनेल/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function fetchGoogleNewsRss(
+  query: string,
+  lang: "mr" | "en"
+): Promise<SourceItem[]> {
+  if (!query) return [];
+  const params =
+    lang === "mr"
+      ? `q=${encodeURIComponent(query)}&hl=mr&gl=IN&ceid=IN:mr`
+      : `q=${encodeURIComponent(query)}&hl=en-IN&gl=IN&ceid=IN:en`;
+  const url = `https://news.google.com/rss/search?${params}`;
+  try {
+    const r = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return [];
+    const xml = await r.text();
+    const items: SourceItem[] = [];
+    const matches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+    for (const itemXml of matches.slice(0, 6)) {
+      const title = decodeXmlEntities(
+        itemXml.match(/<title>([\s\S]*?)<\/title>/)?.[1] || ""
+      );
+      const link = safeUrl(
+        decodeXmlEntities(itemXml.match(/<link>([\s\S]*?)<\/link>/)?.[1] || "")
+      );
+      const sourceName = decodeXmlEntities(
+        itemXml.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] || ""
+      );
+      const pubDate = decodeXmlEntities(
+        itemXml.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || ""
+      );
+      if (title && link) {
+        items.push({
+          title: truncateText(title, 140),
+          url: link,
+          domain: sourceName || getDomain(link) || "news.google.com",
+          stage: `open-news-${lang}`,
+          snippet: truncateText(
+            [sourceName, pubDate].filter(Boolean).join(" · "),
+            160
+          ),
+        });
+      }
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchWikipedia(query: string): Promise<{
+  sources: SourceItem[];
+  notes: string[];
+}> {
+  if (!query) return { sources: [], notes: [] };
+  const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    query
+  )}&format=json&srlimit=4`;
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return { sources: [], notes: [] };
+    const data = (await r.json()) as {
+      query?: {
+        search?: Array<{ title?: string; snippet?: string }>;
+      };
+    };
+    const results = data?.query?.search || [];
+    const sources: SourceItem[] = [];
+    const notes: string[] = [];
+    for (const item of results) {
+      const title = truncateText(item.title, 120);
+      if (!title) continue;
+      const snippet = decodeXmlEntities(String(item.snippet || ""));
+      const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(
+        title.replace(/\s+/g, "_")
+      )}`;
+      sources.push({
+        title: `${title} — Wikipedia`,
+        url: pageUrl,
+        domain: "en.wikipedia.org",
+        stage: "open-wiki",
+        snippet: truncateText(snippet, 240),
+      });
+      notes.push(`Wikipedia [${title}] (${pageUrl}): ${snippet}`);
+    }
+    return { sources, notes };
+  } catch {
+    return { sources: [], notes: [] };
+  }
+}
+
+async function fetchDuckDuckGoInstant(query: string): Promise<{
+  sources: SourceItem[];
+  notes: string[];
+}> {
+  if (!query) return { sources: [], notes: [] };
+  const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(
+    query
+  )}&format=json&no_html=1&skip_disambig=0`;
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return { sources: [], notes: [] };
+    const data = (await r.json()) as {
+      Heading?: string;
+      AbstractText?: string;
+      AbstractURL?: string;
+      OfficialWebsite?: string;
+      RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+    };
+    const sources: SourceItem[] = [];
+    const notes: string[] = [];
+    const absUrl = safeUrl(data.AbstractURL);
+    if (data.AbstractText && absUrl) {
+      sources.push({
+        title: truncateText(data.Heading || query, 120),
+        url: absUrl,
+        domain: getDomain(absUrl),
+        stage: "open-ddg",
+        snippet: truncateText(data.AbstractText, 240),
+      });
+      notes.push(`DuckDuckGo Summary (${absUrl}): ${data.AbstractText}`);
+    }
+    const official = safeUrl(data.OfficialWebsite);
+    if (official) {
+      sources.push({
+        title: `${data.Heading || query} — Official Website`,
+        url: official,
+        domain: getDomain(official),
+        stage: "open-ddg",
+      });
+      notes.push(`Official Website: ${official}`);
+    }
+    for (const topic of (data.RelatedTopics || []).slice(0, 4)) {
+      const tUrl = safeUrl(topic?.FirstURL);
+      if (tUrl && topic?.Text) {
+        sources.push({
+          title: truncateText(topic.Text.split(" - ")[0], 110),
+          url: tUrl,
+          domain: getDomain(tUrl),
+          stage: "open-ddg",
+          snippet: truncateText(topic.Text, 200),
+        });
+      }
+    }
+    return { sources, notes };
+  } catch {
+    return { sources: [], notes: [] };
+  }
+}
+
+async function fetchWikidata(query: string): Promise<{
+  sources: SourceItem[];
+  notes: string[];
+}> {
+  if (!query) return { sources: [], notes: [] };
+  const url = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
+    query
+  )}&language=en&format=json&limit=3`;
+  try {
+    const r = await fetch(url, {
+      headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!r.ok) return { sources: [], notes: [] };
+    const data = (await r.json()) as {
+      search?: Array<{
+        id?: string;
+        label?: string;
+        description?: string;
+        concepturi?: string;
+      }>;
+    };
+    const sources: SourceItem[] = [];
+    const notes: string[] = [];
+    for (const item of data.search || []) {
+      const entityId = truncateText(item.id, 30);
+      if (!entityId) continue;
+      const entityUrl = `https://www.wikidata.org/wiki/${encodeURIComponent(entityId)}`;
+      const desc = truncateText(item.description, 180);
+      const label = truncateText(item.label || entityId, 120);
+      sources.push({
+        title: `${label} (${entityId}) — Wikidata`,
+        url: entityUrl,
+        domain: "www.wikidata.org",
+        stage: "open-wikidata",
+        snippet: desc,
+      });
+      notes.push(`Wikidata [${label} / ${entityId}]: ${desc}`);
+    }
+    return { sources, notes };
+  } catch {
+    return { sources: [], notes: [] };
+  }
+}
+
+async function fetchYouTubeChannels(query: string): Promise<{
+  sources: SourceItem[];
+  notes: string[];
+}> {
+  if (!query) return { sources: [], notes: [] };
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+    query
+  )}`;
+  try {
+    const r = await fetch(url, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
+      },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!r.ok) return { sources: [], notes: [] };
+    const html = await r.text();
+    const handleSet = new Set<string>();
+    for (const m of html.matchAll(/"canonicalBaseUrl":"(\/@[A-Za-z0-9_.-]+)"/g)) {
+      if (m[1]) handleSet.add(m[1]);
+      if (handleSet.size >= 5) break;
+    }
+    const sources: SourceItem[] = [];
+    const notes: string[] = [];
+    for (const h of handleSet) {
+      const chUrl = `https://www.youtube.com${h}`;
+      const handle = h.slice(1);
+      sources.push({
+        title: `YouTube Channel: ${handle}`,
+        url: chUrl,
+        domain: "youtube.com",
+        stage: "open-youtube",
+        snippet: `Discovered YouTube handle matching "${query}"`,
+      });
+      notes.push(`YouTube channel handle discovered: ${handle} (${chUrl})`);
+    }
+    return { sources, notes };
+  } catch {
+    return { sources: [], notes: [] };
+  }
+}
+
+async function runOpenWebOSINT(
+  rawTarget: string,
+  extraKeywords: string[]
+): Promise<{
+  queries: string[];
+  sources: SourceItem[];
+  summaryText: string;
+}> {
+  const baseTerm = cleanSearchTerm(rawTarget) || rawTarget.trim();
+  const kwHint = extraKeywords.find((k) => cleanSearchTerm(k).length >= 2) || "";
+  const primaryQuery = baseTerm || kwHint;
+  const queries = Array.from(
+    new Set(
+      [
+        primaryQuery,
+        `${primaryQuery} WhatsApp channel`,
+        `${primaryQuery} founder owner editor`,
+        kwHint ? cleanSearchTerm(kwHint) : "",
+      ].filter((q) => q.length >= 2)
+    )
+  );
+
+  const [newsMr, newsEn, newsOwner, wiki, ddg, wikidata, youtube] =
+    await Promise.all([
+      fetchGoogleNewsRss(primaryQuery, "mr"),
+      fetchGoogleNewsRss(`${primaryQuery} WhatsApp channel`, "en"),
+      fetchGoogleNewsRss(`${primaryQuery} founder OR owner OR editor`, "en"),
+      fetchWikipedia(primaryQuery),
+      fetchDuckDuckGoInstant(primaryQuery),
+      fetchWikidata(primaryQuery),
+      fetchYouTubeChannels(primaryQuery),
+    ]);
+
+  const map = new Map<string, SourceItem>();
+  for (const s of [
+    ...wiki.sources,
+    ...ddg.sources,
+    ...wikidata.sources,
+    ...youtube.sources,
+    ...newsEn,
+    ...newsOwner,
+    ...newsMr,
+  ]) {
+    if (s.url && !map.has(s.url)) {
+      map.set(s.url, s);
+    }
+  }
+
+  const lines: string[] = [];
+  if (ddg.notes.length > 0) {
+    lines.push("### DuckDuckGo Entity Summary", ...ddg.notes, "");
+  }
+  if (wiki.notes.length > 0) {
+    lines.push("### Wikipedia Findings", ...wiki.notes, "");
+  }
+  if (wikidata.notes.length > 0) {
+    lines.push("### Wikidata Entities", ...wikidata.notes, "");
+  }
+  if (youtube.notes.length > 0) {
+    lines.push("### YouTube Channels Found", ...youtube.notes, "");
+  }
+  const allNews = [...newsEn, ...newsOwner, ...newsMr].slice(0, 14);
+  if (allNews.length > 0) {
+    lines.push(
+      "### Google News Articles (Marathi & English)",
+      ...allNews.map(
+        (n) => `- ${n.title} (${n.domain}${n.snippet ? ` · ${n.snippet}` : ""}) — ${n.url}`
+      ),
+      ""
+    );
+  }
+
+  return {
+    queries,
+    sources: Array.from(map.values()),
+    summaryText: lines.join("\n") || "No matching open-web records returned.",
+  };
+}
+
 function parseApiError(err: unknown, lang: string): {
   status: number;
   message: string;
@@ -774,66 +1126,82 @@ Return a comprehensive, strictly evidence-backed research memorandum listing EVE
       ])
     );
 
-    try {
-      const discoverInteraction = await callWithRetry(() =>
-        ai.interactions.create({
-          model: MODEL,
-          store: false,
-          tools: [{ type: "google_search" }],
-          generation_config: { thinking_level: "medium" },
-          input: discoveryPrompt,
-        })
+    // Try Gemini's built-in Google Search grounding if not in 429 cooldown (fast 10s race!)
+    let googleSearchSucceeded = false;
+    if (Date.now() >= googleSearchCooldownUntil) {
+      try {
+        const timeoutErr = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("google_search_timeout")), 10000)
+        );
+        const discoverInteraction = await Promise.race([
+          ai.interactions.create({
+            model: MODEL,
+            store: false,
+            tools: [{ type: "google_search" }],
+            generation_config: { thinking_level: "medium" },
+            input: discoveryPrompt,
+          }),
+          timeoutErr,
+        ]);
+        discoveryData = extractQueriesAndSources(discoverInteraction, "discover");
+        registerFindings(discoveryData.queries, discoveryData.sources);
+        googleSearchSucceeded = true;
+      } catch (searchErr) {
+        const errInfo = extractRawErrorInfo(searchErr);
+        if (isQuotaError(searchErr)) {
+          googleSearchCooldownUntil = Date.now() + 5 * 60 * 1000;
+        }
+        console.error(
+          `Stage 2 google_search fallback triggered (status=${errInfo.statusCode ?? "unknown"}): ${truncateText(errInfo.message, 140)}`
+        );
+      }
+    }
+
+    // Always run Multi-Source Open Web OSINT (Google News RSS mr/en, Wikipedia, DuckDuckGo, Wikidata, YouTube)
+    // when google_search is unavailable/quota-limited OR in Deep Research mode for broader Marathi coverage!
+    if (!googleSearchSucceeded || depth === "deep") {
+      const extraKw = Array.isArray(extractedClues?.searchKeywords)
+        ? (extractedClues.searchKeywords as unknown[]).map((k) => String(k || ""))
+        : [];
+      const openOsint = await runOpenWebOSINT(
+        primaryTarget || channelQuery,
+        extraKw
       );
-
-      discoveryData = extractQueriesAndSources(discoverInteraction, "discover");
-      registerFindings(discoveryData.queries, discoveryData.sources);
-
-      emit({
-        type: "stage",
-        stage: "discover",
-        status: "done",
-        label:
-          language === "mr"
-            ? "टप्पा २ पूर्ण: वेब व सोशल दुवे सापडले"
-            : "Stage 2 Complete: Web & Social Leads Found",
-        detail:
-          language === "mr"
-            ? `${discoveryData.queries.length} शोध क्वेरी · ${discoveryData.sources.length} सार्वजनिक स्रोत`
-            : `${discoveryData.queries.length} search queries · ${discoveryData.sources.length} public sources`,
-        queries: discoveryData.queries,
-        sourcesFound: discoveryData.sources.length,
-      });
-    } catch (searchErr) {
-      const errInfo = extractRawErrorInfo(searchErr);
-      console.error(
-        `Stage 2 google_search failed (status=${errInfo.statusCode ?? "unknown"}): ${truncateText(errInfo.message, 180)}`
+      registerFindings(openOsint.queries, openOsint.sources);
+      discoveryData.queries = Array.from(
+        new Set([...discoveryData.queries, ...openOsint.queries])
       );
+      discoveryData.sources = Array.from(allSourcesMap.values());
+      discoveryData.text = [discoveryData.text, openOsint.summaryText]
+        .filter(Boolean)
+        .join("\n\n");
 
-      if (isQuotaError(searchErr) && (screenshot || explicitUrls.length > 0)) {
+      if (!googleSearchSucceeded) {
         searchQuotaLimited = true;
         const warnMsg =
           language === "mr"
-            ? "सध्याच्या API की वर Google Search कोटा मर्यादा (429) पूर्ण झाल्यामुळे थेट वेब सर्च उपलब्ध नाही. त्यामुळे हा अहवाल तुमच्या स्क्रीनशॉटमधील संकेत आणि दिलेल्या लिंकच्या प्रत्यक्ष पृष्ठ तपासणीवर आधारित आहे. संपूर्ण वेब शोधासाठी Settings > Secrets मध्ये बिलिंग-सक्षम API की निवडा."
-            : "Google Search grounding hit its quota limit (429) on the current API key. This report uses verified clues from your screenshot and direct URL inspection instead. Select a billing-enabled API key in Settings > Secrets for full live web search.";
+            ? "सध्याच्या API की वर Gemini Google Search कोटा मर्यादा (429) असल्यामुळे, हा अहवाल थेट Google News (मराठी/इंग्रजी), Wikipedia, Wikidata, DuckDuckGo, YouTube चॅनेल शोध आणि प्रत्यक्ष पृष्ठ तपासणी (URL Context) वरून तयार केला आहे."
+            : "Gemini's built-in Google Search hit its quota limit (429), so this report was compiled using live Google News (Marathi/English), Wikipedia, Wikidata, DuckDuckGo, YouTube channel lookup, and direct URL inspection.";
         warnings.push(warnMsg);
         emit({ type: "warning", warning: warnMsg });
-        emit({
-          type: "stage",
-          stage: "discover",
-          status: "skipped",
-          label:
-            language === "mr"
-              ? "टप्पा २: Google Search कोटा मर्यादा (429)"
-              : "Stage 2: Google Search Quota Reached (429)",
-          detail:
-            language === "mr"
-              ? "उपलब्ध स्क्रीनशॉट संकेत व थेट लिंक तपासणीकडे पुढे जात आहे."
-              : "Continuing with extracted screenshot clues and direct URL inspection.",
-        });
-      } else {
-        throw searchErr;
       }
     }
+
+    emit({
+      type: "stage",
+      stage: "discover",
+      status: "done",
+      label:
+        language === "mr"
+          ? "टप्पा २ पूर्ण: वेब व सोशल दुवे सापडले"
+          : "Stage 2 Complete: Web & Social Leads Found",
+      detail:
+        language === "mr"
+          ? `${allQueries.size} शोध क्वेरी · ${allSourcesMap.size} सार्वजनिक स्रोत`
+          : `${allQueries.size} search queries · ${allSourcesMap.size} public sources`,
+      queries: Array.from(allQueries),
+      sourcesFound: allSourcesMap.size,
+    });
 
     if (clientClosed) return;
 
@@ -1436,15 +1804,17 @@ app.post("/api/followup", async (req, res) => {
 
     const questionUrls = extractUrlsFromText(question);
     let interaction;
+    let extraSources: SourceItem[] = [];
 
-    try {
-      interaction = await callWithRetry(() =>
-        ai.interactions.create({
-          model: MODEL,
-          store: false,
-          tools: [{ type: "google_search" }],
-          generation_config: { thinking_level: "medium" },
-          input: `You are continuing an OSINT web investigation for the WhatsApp Channel "${channelName}".
+    if (Date.now() >= googleSearchCooldownUntil) {
+      try {
+        interaction = await Promise.race([
+          ai.interactions.create({
+            model: MODEL,
+            store: false,
+            tools: [{ type: "google_search" }],
+            generation_config: { thinking_level: "medium" },
+            input: `You are continuing an OSINT web investigation for the WhatsApp Channel "${channelName}".
 
 Existing investigation context:
 ${contextSummary}
@@ -1454,27 +1824,52 @@ User's follow-up investigation question:
 
 Search the web thoroughly to answer using strictly verified, publicly available information. Never fabricate private phone numbers, emails, or identities. Cite the source websites clearly in your explanation.
 ${langHint}`,
-        })
-      );
-    } catch (searchErr) {
-      if (isQuotaError(searchErr) && questionUrls.length > 0) {
-        interaction = await callWithRetry(() =>
-          ai.interactions.create({
-            model: MODEL,
-            store: false,
-            tools: [{ type: "url_context" }],
-            generation_config: { thinking_level: "medium" },
-            input: `Inspect the provided URLs (${questionUrls.join(", ")}) to answer this follow-up OSINT question for "${channelName}": "${question}".
-Context: ${contextSummary}
-Stay strictly factual and grounded. ${langHint}`,
-          })
-        );
-      } else {
-        throw searchErr;
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("google_search_timeout")), 10000)
+          ),
+        ]);
+      } catch (searchErr) {
+        if (isQuotaError(searchErr)) {
+          googleSearchCooldownUntil = Date.now() + 5 * 60 * 1000;
+        }
       }
     }
 
+    if (!interaction) {
+      const openData = await runOpenWebOSINT(`${channelName} ${question}`, [channelName]);
+      extraSources = openData.sources.slice(0, 8);
+      interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL,
+          store: false,
+          ...(questionUrls.length > 0 ? { tools: [{ type: "url_context" }] } : {}),
+          generation_config: { thinking_level: "medium" },
+          input: `You are continuing an OSINT investigation for the WhatsApp Channel "${channelName}".
+
+Existing investigation context:
+${contextSummary}
+
+Live Public Web Findings (Google News, Wikipedia, DuckDuckGo, Wikidata, YouTube):
+${openData.summaryText.slice(0, 5000)}
+
+${questionUrls.length > 0 ? `Also inspect these URLs directly: ${questionUrls.join(", ")}` : ""}
+
+User's follow-up investigation question:
+"${question}"
+
+Answer strictly based on verified, publicly available evidence above. Never fabricate private phone numbers, emails, or identities. Mention the exact source URLs/sites supporting each claim.
+${langHint}`,
+        })
+      );
+    }
+
     const data = extractQueriesAndSources(interaction, "followup");
+    const mergedMap = new Map<string, SourceItem>();
+    for (const s of [...data.sources, ...extraSources]) {
+      if (s.url && !mergedMap.has(s.url)) mergedMap.set(s.url, s);
+    }
+
     res.json({
       id: crypto.randomUUID(),
       question,
@@ -1483,7 +1878,7 @@ Stay strictly factual and grounded. ${langHint}`,
         (language === "mr"
           ? "या प्रश्नासाठी सार्वजनिक वेबवर कोणतीही खात्रीशीर माहिती सापडली नाही."
           : "No verified public information was found on the web for this follow-up question."),
-      sources: data.sources,
+      sources: Array.from(mergedMap.values()),
       createdAt: new Date().toISOString(),
     });
   } catch (err) {
