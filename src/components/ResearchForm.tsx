@@ -64,10 +64,38 @@ export function ResearchForm({
       }
       const reader = new FileReader();
       reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setScreenshot(reader.result);
+        if (typeof reader.result !== 'string') return;
+        const rawDataUrl = reader.result;
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 1400;
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            const scale = Math.min(maxDim / width, maxDim / height);
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setScreenshot(rawDataUrl);
+            setFileName(file.name || 'screenshot.png');
+            return;
+          }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/jpeg', 0.84);
+          setScreenshot(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+          setFileName(file.name || 'screenshot.jpg');
+        };
+        img.onerror = () => {
+          setScreenshot(rawDataUrl);
           setFileName(file.name || 'screenshot.png');
-        }
+        };
+        img.src = rawDataUrl;
       };
       reader.readAsDataURL(file);
     },

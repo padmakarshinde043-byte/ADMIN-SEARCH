@@ -8,7 +8,6 @@ import type {
   ProgressStage,
   ResearchDepth,
   ResearchDossier,
-  ResearchSSEEvent,
 } from './types/research';
 import { COPY, LIMIT_POINTS, METHOD_STEPS } from './utils/i18n';
 import { ResearchForm } from './components/ResearchForm';
@@ -140,8 +139,23 @@ export default function App() {
     setStages(createInitialStages(language));
     setIsLoading(true);
 
+    let activeJobId = '';
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const id = window.setTimeout(resolve, ms);
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            window.clearTimeout(id);
+            resolve();
+          },
+          { once: true }
+        );
+      });
+
     try {
-      const response = await fetch('/api/research', {
+      const startResp = await fetch('/api/research', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -151,92 +165,125 @@ export default function App() {
         }),
       });
 
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
+      const startData = await startResp.json().catch(() => ({}));
+      if (!startResp.ok) {
         throw new Error(
-          data?.error ||
+          startData?.error ||
             (language === 'mr'
               ? 'तपासणी सुरू करण्यात अडचण आली.'
               : 'Failed to start research.')
         );
       }
 
-      if (!response.body) {
+      activeJobId = String(startData?.jobId || '');
+      if (!activeJobId) {
         throw new Error(
           language === 'mr'
-            ? 'सर्व्हरकडून प्रतिसाद मिळाला नाही.'
-            : 'No response stream received from server.'
+            ? 'सर्व्हरकडून तपासणी आयडी मिळाला नाही.'
+            : 'No research job ID returned from server.'
         );
       }
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      // Poll job state every 1.5s with transient error tolerance (zero proxy SSE timeouts!)
+      let consecutiveFailures = 0;
+      while (!controller.signal.aborted) {
+        await sleep(1400);
+        if (controller.signal.aborted) break;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        const chunks = buffer.split('\n\n');
-        buffer = chunks.pop() || '';
-
-        for (const chunk of chunks) {
-          const lines = chunk.split('\n');
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const jsonStr = line.slice(6).trim();
-            if (!jsonStr) continue;
-            let event: ResearchSSEEvent;
-            try {
-              event = JSON.parse(jsonStr) as ResearchSSEEvent;
-            } catch {
-              continue;
-            }
-
-            if (event.type === 'stage' && event.stage) {
-              setStages((prev) =>
-                prev.map((s) =>
-                  s.key === event.stage
-                    ? {
-                        ...s,
-                        status: event.status ?? s.status,
-                        label: event.label ?? s.label,
-                        detail: event.detail ?? s.detail,
-                      }
-                    : s
-                )
-              );
-            } else if (event.type === 'clues' && event.clues) {
-              setLiveClues(event.clues);
-            } else if (event.type === 'query' && event.query) {
-              const q = event.query;
-              setLiveQueries((prev) => (prev.includes(q) ? prev : [...prev, q]));
-            } else if (event.type === 'source' && event.source) {
-              const src = event.source;
-              setLiveSources((prev) =>
-                prev.some((item) => item.url === src.url) ? prev : [...prev, src]
-              );
-            } else if (event.type === 'warning' && event.warning) {
-              setErrorMsg(event.warning);
-            } else if (event.type === 'complete' && event.dossier) {
-              const finished = event.dossier;
-              if (finished.warnings && finished.warnings.length > 0) {
-                setErrorMsg('');
-              }
-              setActiveDossier(finished);
-              setHistory((prev) => [
-                finished,
-                ...prev.filter((h) => h.id !== finished.id),
-              ]);
-            } else if (event.type === 'error' && event.error) {
-              setErrorMsg(event.error);
-            }
+        let pollResp: Response;
+        try {
+          pollResp = await fetch(`/api/research/${encodeURIComponent(activeJobId)}`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          consecutiveFailures = 0;
+        } catch (netErr) {
+          if ((netErr as Error)?.name === 'AbortError') break;
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 6) {
+            throw new Error(
+              language === 'mr'
+                ? 'सर्व्हरशी संपर्क तुटला आहे. कृपया इंटरनेट तपासून पुन्हा प्रयत्न करा.'
+                : 'Lost connection to the server. Please check your connection and try again.'
+            );
           }
+          await sleep(1500);
+          continue;
+        }
+
+        if (pollResp.status === 404) {
+          throw new Error(
+            language === 'mr'
+              ? 'तपासणी सत्र संपले किंवा सर्व्हर रीस्टार्ट झाला. कृपया पुन्हा प्रयत्न करा.'
+              : 'Research session expired or server restarted. Please try again.'
+          );
+        }
+
+        if (!pollResp.ok) {
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 6) {
+            throw new Error(
+              language === 'mr'
+                ? 'तपासणी स्थिती मिळवताना अडचण आली. कृपया पुन्हा प्रयत्न करा.'
+                : 'Could not retrieve research status. Please try again.'
+            );
+          }
+          continue;
+        }
+
+        const job = (await pollResp.json()) as {
+          status: 'running' | 'completed' | 'failed' | 'cancelled';
+          stages?: ProgressStage[];
+          clues?: ExtractedClues | null;
+          queries?: string[];
+          sources?: GroundedSource[];
+          warnings?: string[];
+          dossier?: ResearchDossier | null;
+          error?: string;
+        };
+
+        if (Array.isArray(job.stages)) setStages(job.stages);
+        if (job.clues) setLiveClues(job.clues);
+        if (Array.isArray(job.queries)) setLiveQueries(job.queries);
+        if (Array.isArray(job.sources)) setLiveSources(job.sources);
+
+        if (job.status === 'completed' && job.dossier) {
+          const finished = job.dossier;
+          setErrorMsg('');
+          setActiveDossier(finished);
+          setHistory((prev) => [
+            finished,
+            ...prev.filter((h) => h.id !== finished.id),
+          ]);
+          break;
+        }
+
+        if (job.status === 'failed') {
+          setErrorMsg(
+            job.error ||
+              (language === 'mr'
+                ? 'तपासणीदरम्यान अडचण आली.'
+                : 'Research failed.')
+          );
+          break;
+        }
+
+        if (job.status === 'cancelled') {
+          break;
+        }
+
+        if (Array.isArray(job.warnings) && job.warnings.length > 0) {
+          setErrorMsg(job.warnings[0]);
         }
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
+        if (activeJobId) {
+          void fetch(`/api/research/${encodeURIComponent(activeJobId)}`, {
+            method: 'DELETE',
+          }).catch(() => {});
+        }
         return;
       }
       setErrorMsg(

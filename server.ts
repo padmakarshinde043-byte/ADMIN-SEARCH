@@ -366,7 +366,83 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
 });
 
-app.post("/api/research", async (req, res) => {
+interface ResearchJobStage {
+  key: "extract" | "discover" | "correlate" | "synthesize";
+  status: "pending" | "active" | "done" | "error" | "skipped";
+  label: string;
+  detail: string;
+}
+
+interface ResearchJob {
+  id: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  createdAt: number;
+  updatedAt: number;
+  stages: ResearchJobStage[];
+  clues: Record<string, unknown> | null;
+  queries: string[];
+  sources: SourceItem[];
+  warnings: string[];
+  dossier: Record<string, unknown> | null;
+  error: string;
+}
+
+const researchJobs = new Map<string, ResearchJob>();
+const JOB_TTL_MS = 30 * 60 * 1000;
+
+function pruneOldJobs() {
+  const now = Date.now();
+  for (const [id, job] of researchJobs.entries()) {
+    if (now - job.updatedAt > JOB_TTL_MS) {
+      researchJobs.delete(id);
+    }
+  }
+  while (researchJobs.size > 30) {
+    const oldestKey = researchJobs.keys().next().value;
+    if (!oldestKey) break;
+    researchJobs.delete(oldestKey);
+  }
+}
+
+function makeInitialStages(language: "mr" | "en"): ResearchJobStage[] {
+  if (language === "mr") {
+    return [
+      { key: "extract", status: "pending", label: "टप्पा १: स्क्रीनशॉटचे सूक्ष्म विश्लेषण", detail: "" },
+      { key: "discover", status: "pending", label: "टप्पा २: संपूर्ण वेब व सोशल मीडिया शोध", detail: "" },
+      { key: "correlate", status: "pending", label: "टप्पा ३: सखोल परस्पर-पडताळणी व पृष्ठ तपासणी", detail: "" },
+      { key: "synthesize", status: "pending", label: "टप्पा ४: सविस्तर तपासणी अहवाल तयार करत आहे", detail: "" },
+    ];
+  }
+  return [
+    { key: "extract", status: "pending", label: "Stage 1: Visual Screenshot Analysis", detail: "" },
+    { key: "discover", status: "pending", label: "Stage 2: Broad Web & Social Discovery", detail: "" },
+    { key: "correlate", status: "pending", label: "Stage 3: Deep Entity Correlation & Page Inspection", detail: "" },
+    { key: "synthesize", status: "pending", label: "Stage 4: Compiling Structured Intelligence Dossier", detail: "" },
+  ];
+}
+
+app.get("/api/research/:jobId", (req, res) => {
+  const jobId = String(req.params.jobId || "").trim();
+  const job = researchJobs.get(jobId);
+  if (!job) {
+    res.status(404).json({ error: "Research job not found or expired." });
+    return;
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.json(job);
+});
+
+app.delete("/api/research/:jobId", (req, res) => {
+  const jobId = String(req.params.jobId || "").trim();
+  const job = researchJobs.get(jobId);
+  if (job && job.status === "running") {
+    job.status = "cancelled";
+    job.updatedAt = Date.now();
+  }
+  res.json({ ok: true });
+});
+
+app.post("/api/research", (req, res) => {
   const body = req.body as Record<string, unknown> | undefined;
   const channelQuery = truncateText(body?.channelQuery, 400);
   const extraHints = truncateText(body?.extraHints, 600);
@@ -406,23 +482,69 @@ app.post("/api/research", async (req, res) => {
     return;
   }
 
-  // Set up SSE headers
-  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Cache-Control", "no-cache, no-transform");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders?.();
+  pruneOldJobs();
+
+  const jobId = crypto.randomUUID();
+  const job: ResearchJob = {
+    id: jobId,
+    status: "running",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    stages: makeInitialStages(language),
+    clues: null,
+    queries: [],
+    sources: [],
+    warnings: [],
+    dossier: null,
+    error: "",
+  };
+  researchJobs.set(jobId, job);
+
+  // Immediately respond with 202 so proxy never times out waiting for long research
+  res.status(202).json({ jobId, status: "running" });
 
   let clientClosed = false;
-  res.on("close", () => {
-    if (!res.writableEnded) {
-      clientClosed = true;
-    }
-  });
 
   const emit = (payload: Record<string, unknown>) => {
-    if (clientClosed || res.writableEnded) return;
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (job.status === "cancelled") {
+      clientClosed = true;
+      return;
+    }
+    job.updatedAt = Date.now();
+    const t = payload.type;
+    if (t === "stage" && typeof payload.stage === "string") {
+      job.stages = job.stages.map((s) =>
+        s.key === payload.stage
+          ? {
+              ...s,
+              status: (payload.status as ResearchJobStage["status"]) ?? s.status,
+              label: typeof payload.label === "string" ? payload.label : s.label,
+              detail: typeof payload.detail === "string" ? payload.detail : s.detail,
+            }
+          : s
+      );
+    } else if (t === "clues" && payload.clues && typeof payload.clues === "object") {
+      job.clues = payload.clues as Record<string, unknown>;
+    } else if (t === "query" && typeof payload.query === "string") {
+      if (!job.queries.includes(payload.query)) {
+        job.queries.push(payload.query);
+      }
+    } else if (t === "source" && payload.source && typeof payload.source === "object") {
+      const src = payload.source as SourceItem;
+      if (!job.sources.some((x) => x.url === src.url)) {
+        job.sources.push(src);
+      }
+    } else if (t === "warning" && typeof payload.warning === "string") {
+      if (!job.warnings.includes(payload.warning)) {
+        job.warnings.push(payload.warning);
+      }
+    } else if (t === "complete" && payload.dossier && typeof payload.dossier === "object") {
+      job.dossier = payload.dossier as Record<string, unknown>;
+      job.status = "completed";
+    } else if (t === "error" && typeof payload.error === "string") {
+      job.error = payload.error;
+      job.status = "failed";
+    }
   };
 
   const allQueries = new Set<string>();
@@ -443,6 +565,7 @@ app.post("/api/research", async (req, res) => {
     }
   };
 
+  void (async () => {
   try {
     let extractedClues: Record<string, unknown> | null = null;
 
@@ -1267,7 +1390,6 @@ ${verifiedSourcesList || "None found."}`;
     });
 
     emit({ type: "complete", dossier });
-    res.end();
   } catch (err) {
     const info = extractRawErrorInfo(err);
     console.error(
@@ -1275,8 +1397,8 @@ ${verifiedSourcesList || "None found."}`;
     );
     const parsed = parseApiError(err, language);
     emit({ type: "error", error: parsed.message });
-    res.end();
   }
+  })();
 });
 
 app.post("/api/followup", async (req, res) => {
