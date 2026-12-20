@@ -6,7 +6,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { Language, ResearchDepth } from '../types/research';
+import type { EvidenceRecord, Language, ResearchDepth } from '../types/research';
 import { COPY, EXAMPLE_QUERIES } from '../utils/i18n';
 
 interface ResearchFormProps {
@@ -18,6 +18,7 @@ interface ResearchFormProps {
     region: string;
     depth: ResearchDepth;
     screenshot: string | null;
+    evidenceRecord?: EvidenceRecord | null;
   }) => void;
   onCancel?: () => void;
 }
@@ -38,10 +39,23 @@ export function ResearchForm({
   const [depth, setDepth] = useState<ResearchDepth>('deep');
   const [showMore, setShowMore] = useState(false);
   const [screenshot, setScreenshot] = useState<string | null>(null);
+  const [evidenceRecord, setEvidenceRecord] = useState<EvidenceRecord | null>(null);
   const [fileName, setFileName] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [formError, setFormError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const computeSha256 = async (file: File): Promise<string> => {
+    try {
+      const buf = await file.arrayBuffer();
+      const hashBuffer = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(hashBuffer))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    } catch {
+      return '';
+    }
+  };
 
   const processFile = useCallback(
     (file: File) => {
@@ -62,12 +76,15 @@ export function ResearchForm({
         );
         return;
       }
+      const shaPromise = computeSha256(file);
       const reader = new FileReader();
       reader.onload = () => {
         if (typeof reader.result !== 'string') return;
         const rawDataUrl = reader.result;
         const img = new Image();
         img.onload = () => {
+          const origWidth = img.naturalWidth || img.width;
+          const origHeight = img.naturalHeight || img.height;
           const maxDim = 1400;
           let { width, height } = img;
           if (width > maxDim || height > maxDim) {
@@ -79,21 +96,47 @@ export function ResearchForm({
           canvas.width = width;
           canvas.height = height;
           const ctx = canvas.getContext('2d');
+          const resolvedName = file.name || 'screenshot.png';
           if (!ctx) {
             setScreenshot(rawDataUrl);
-            setFileName(file.name || 'screenshot.png');
-            return;
+            setFileName(resolvedName);
+          } else {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            const compressed = canvas.toDataURL('image/jpeg', 0.84);
+            setScreenshot(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+            setFileName(file.name || 'screenshot.jpg');
           }
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, width, height);
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.84);
-          setScreenshot(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
-          setFileName(file.name || 'screenshot.jpg');
+          void shaPromise.then((sha256) => {
+            if (!sha256) return;
+            setEvidenceRecord({
+              sha256,
+              fileName: resolvedName,
+              mimeType: file.type,
+              sizeBytes: file.size,
+              width: origWidth,
+              height: origHeight,
+              capturedAt: new Date().toISOString(),
+            });
+          });
         };
         img.onerror = () => {
+          const resolvedName = file.name || 'screenshot.png';
           setScreenshot(rawDataUrl);
-          setFileName(file.name || 'screenshot.png');
+          setFileName(resolvedName);
+          void shaPromise.then((sha256) => {
+            if (!sha256) return;
+            setEvidenceRecord({
+              sha256,
+              fileName: resolvedName,
+              mimeType: file.type,
+              sizeBytes: file.size,
+              width: 0,
+              height: 0,
+              capturedAt: new Date().toISOString(),
+            });
+          });
         };
         img.src = rawDataUrl;
       };
@@ -147,6 +190,7 @@ export function ResearchForm({
       region: region.trim(),
       depth,
       screenshot,
+      evidenceRecord,
     });
   };
 
@@ -245,12 +289,18 @@ export function ResearchForm({
                     ? 'स्क्रीनशॉट तयार आहे — तपासणीवेळी नाव, बायो, वॉटरमार्क व लिंक वाचले जातील.'
                     : 'Screenshot ready — name, bio, watermarks & links will be extracted.'}
                 </p>
+                {evidenceRecord?.sha256 && (
+                  <p className="text-[11px] font-mono text-[#0F766E] mt-1 truncate">
+                    SHA-256: {evidenceRecord.sha256.slice(0, 16)}…{evidenceRecord.sha256.slice(-8)}
+                  </p>
+                )}
               </div>
               <button
                 type="button"
                 disabled={isLoading}
                 onClick={() => {
                   setScreenshot(null);
+                  setEvidenceRecord(null);
                   setFileName('');
                 }}
                 className="px-3 py-2 text-xs font-medium text-[#BE123C] hover:bg-[#FFF1F2] rounded-md transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"

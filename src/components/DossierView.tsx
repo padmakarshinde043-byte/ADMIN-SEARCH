@@ -6,31 +6,48 @@ import {
   ExternalLink,
   Loader2,
   Printer,
+  Scale,
   Search,
   Send,
+  ShieldCheck,
 } from 'lucide-react';
 import type {
+  DomainIntelResult,
   FollowUpEntry,
   Language,
   ResearchDossier,
+  YouTubeInspectionResult,
 } from '../types/research';
 import { COPY } from '../utils/i18n';
 import {
   confidenceColorClass,
   dossierToMarkdown,
   formatTimestamp,
+  generateStructuredDorks,
   isSafeHttpUrl,
+  matchBarColor,
+  matchScoreColor,
   triggerDownload,
 } from '../utils/helpers';
 import { EntityGraph } from './EntityGraph';
+import { YouTubeInspector } from './YouTubeInspector';
 
-type TabKey = 'overview' | 'admins' | 'footprint' | 'graph' | 'sources' | 'leads';
+type TabKey =
+  | 'overview'
+  | 'admins'
+  | 'footprint'
+  | 'tools'
+  | 'graph'
+  | 'sources'
+  | 'leads';
 
 interface DossierViewProps {
   dossier: ResearchDossier;
   language: Language;
   onNewResearch: () => void;
   onFollowUpAdded: (dossierId: string, entry: FollowUpEntry) => void;
+  onYouTubeInspected?: (dossierId: string, result: YouTubeInspectionResult) => void;
+  onDomainIntelAdded?: (dossierId: string, result: DomainIntelResult) => void;
 }
 
 export function DossierView({
@@ -38,10 +55,13 @@ export function DossierView({
   language,
   onNewResearch,
   onFollowUpAdded,
+  onYouTubeInspected,
+  onDomainIntelAdded,
 }: DossierViewProps) {
   const t = COPY[language];
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
   const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState('');
   const [followUpQ, setFollowUpQ] = useState('');
   const [followUpLoading, setFollowUpLoading] = useState(false);
   const [followUpError, setFollowUpError] = useState('');
@@ -121,14 +141,27 @@ export function DossierView({
     }
   };
 
+  const handleCopyText = async (value: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(''), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
   const tabs: Array<{ key: TabKey; label: string }> = [
     { key: 'overview', label: t.tabs.overview },
     { key: 'admins', label: t.tabs.admins },
     { key: 'footprint', label: t.tabs.footprint },
+    { key: 'tools', label: t.tabs.tools },
     { key: 'graph', label: t.tabs.graph },
     { key: 'sources', label: t.tabs.sources },
     { key: 'leads', label: t.tabs.leads },
   ];
+
+  const structuredDorks = generateStructuredDorks(dossier, language);
 
   return (
     <article className="max-w-5xl mx-auto w-full space-y-6">
@@ -410,6 +443,56 @@ export function DossierView({
             </div>
           </div>
 
+          {/* SHA-256 Evidence Preservation Record */}
+          {dossier.evidenceRecord && (
+            <div className="bg-white border border-[#E2E8F0] rounded-xl p-5 sm:p-6 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#0F172A] inline-flex items-center gap-2">
+                  <ShieldCheck
+                    className="w-4 h-4 text-[#0F766E]"
+                    aria-hidden="true"
+                  />
+                  {language === 'mr'
+                    ? 'पुरावा सुरक्षितता नोंद (SHA-256 Hash)'
+                    : 'Screenshot Evidence Preservation (SHA-256)'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopyText(dossier.evidenceRecord!.sha256, 'sha256')
+                  }
+                  className="text-xs font-medium text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                >
+                  {copiedKey === 'sha256' ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {copiedKey === 'sha256'
+                    ? t.copied
+                    : language === 'mr'
+                      ? 'Hash कॉपी'
+                      : 'Copy Hash'}
+                </button>
+              </div>
+              <p className="font-mono text-xs text-[#0F172A] break-all bg-[#F8FAFC] border border-[#E2E8F0] rounded-lg px-3.5 py-2">
+                {dossier.evidenceRecord.sha256}
+              </p>
+              <p className="text-xs text-[#64748B] font-mono">
+                {[
+                  dossier.evidenceRecord.fileName,
+                  dossier.evidenceRecord.width > 0
+                    ? `${dossier.evidenceRecord.width}x${dossier.evidenceRecord.height}`
+                    : '',
+                  `${Math.max(1, Math.round(dossier.evidenceRecord.sizeBytes / 1024))} KB`,
+                  formatTimestamp(dossier.evidenceRecord.capturedAt, language),
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+            </div>
+          )}
+
           {/* Privacy Notice */}
           <div className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-5 text-xs text-[#475569] leading-relaxed">
             <strong className="text-[#0F172A]">{t.privacyHeading}:</strong>{' '}
@@ -435,8 +518,8 @@ export function DossierView({
                   key={`${admin.name}-${idx}`}
                   className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-4"
                 >
-                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
-                    <div>
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                    <div className="min-w-0">
                       <h3 className="text-lg font-bold text-[#0F172A]">
                         {admin.name}
                       </h3>
@@ -446,14 +529,65 @@ export function DossierView({
                           .join(' · ')}
                       </p>
                     </div>
-                    <span
-                      className={`text-xs font-semibold shrink-0 ${confidenceColorClass(
-                        admin.confidence
-                      )}`}
-                    >
-                      {t.confidence[admin.confidence] || admin.confidence}
-                    </span>
+                    <div className="flex sm:flex-col sm:items-end gap-2 sm:gap-0.5 shrink-0">
+                      {typeof admin.matchScore === 'number' && (
+                        <span
+                          className={`text-lg font-bold font-mono tabular-nums ${matchScoreColor(
+                            admin.matchScore
+                          )}`}
+                        >
+                          {admin.matchScore}%{' '}
+                          <span className="text-[11px] font-sans font-medium text-[#64748B]">
+                            {language === 'mr' ? 'जुळणी' : 'match'}
+                          </span>
+                        </span>
+                      )}
+                      <span
+                        className={`text-xs font-semibold ${confidenceColorClass(
+                          admin.confidence
+                        )}`}
+                      >
+                        {t.confidence[admin.confidence] || admin.confidence}
+                      </span>
+                    </div>
                   </div>
+
+                  {typeof admin.matchScore === 'number' && (
+                    <div className="space-y-2.5">
+                      <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${matchBarColor(
+                            admin.matchScore
+                          )}`}
+                          style={{
+                            width: `${Math.max(2, Math.min(100, admin.matchScore))}%`,
+                          }}
+                        />
+                      </div>
+                      {admin.matchBreakdown && admin.matchBreakdown.length > 0 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-x-4 gap-y-2 text-[11px]">
+                          {admin.matchBreakdown.map((sig) => (
+                            <div key={sig.key} className="min-w-0">
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-[#475569] truncate">
+                                  {language === 'mr' ? sig.labelMr : sig.labelEn}
+                                </span>
+                                <span
+                                  className={`font-mono tabular-nums font-semibold shrink-0 ${
+                                    sig.matched
+                                      ? 'text-[#0F766E]'
+                                      : 'text-[#94A3B8]'
+                                  }`}
+                                >
+                                  {sig.points}/{sig.maxPoints}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <p className="text-sm text-[#334155] leading-relaxed">
                     {admin.confidenceReason}
@@ -661,7 +795,17 @@ export function DossierView({
         </section>
       )}
 
-      {/* TAB 4: RELATIONSHIP GRAPH */}
+      {/* TAB 4: YOUTUBE ABOUT & DOMAIN RDAP/SSL INSPECTOR */}
+      {activeTab === 'tools' && (
+        <YouTubeInspector
+          dossier={dossier}
+          language={language}
+          onYouTubeInspected={(id, res) => onYouTubeInspected?.(id, res)}
+          onDomainIntelAdded={(id, res) => onDomainIntelAdded?.(id, res)}
+        />
+      )}
+
+      {/* TAB 5: RELATIONSHIP GRAPH */}
       {activeTab === 'graph' && (
         <EntityGraph
           nodes={dossier.evidenceGraph.nodes}
@@ -762,43 +906,156 @@ export function DossierView({
         </div>
       )}
 
-      {/* TAB 6: NEXT INVESTIGATION LEADS */}
+      {/* TAB 7: NEXT INVESTIGATION LEADS, ADVANCED DORKS & LAWFUL REPORTING */}
       {activeTab === 'leads' && (
-        <section className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-4">
-          <h2 className="text-base font-bold text-[#0F172A]">{t.leadsTitle}</h2>
-          <div className="divide-y divide-[#F1F5F9]">
-            {dossier.nextInvestigationLeads.map((lead, idx) => {
-              const googleUrl = `https://www.google.com/search?q=${encodeURIComponent(
-                lead.query
-              )}`;
-              return (
-                <div
-                  key={idx}
-                  className="py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <p className="text-sm font-semibold text-[#0F172A]">
-                      {lead.title}
-                    </p>
-                    <p className="text-xs text-[#475569]">{lead.purpose}</p>
-                    <p className="text-xs font-mono text-[#64748B] break-all">
-                      {lead.query}
-                    </p>
-                  </div>
-                  <a
-                    href={googleUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-3.5 py-2 text-xs font-semibold text-[#0F766E] border border-[#0F766E]/30 hover:bg-[#F0FDFA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center"
+        <div className="space-y-6">
+          {structuredDorks.length > 0 && (
+            <section className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-4">
+              <div className="space-y-1">
+                <h2 className="text-base font-bold text-[#0F172A]">
+                  {language === 'mr'
+                    ? 'प्रगत क्रॉस-प्लॅटफॉर्म Google Dorks (अचूक शोध)'
+                    : 'Advanced Cross-Platform Google Dorks'}
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  {language === 'mr'
+                    ? 'वेगवेगळ्या प्लॅटफॉर्मवर समान नाव, पोस्ट मजकूर, संपादक किंवा WhatsApp लिंक शोधण्यासाठी तयार केलेल्या कायदेशीर शोध क्वेरी.'
+                    : 'Ready-to-run lawful search operators to cross-match exact post phrases, invite links, handles, and ownership mentions.'}
+                </p>
+              </div>
+              <div className="divide-y divide-[#F1F5F9]">
+                {structuredDorks.map((dork, idx) => {
+                  const googleUrl = `https://www.google.com/search?q=${encodeURIComponent(
+                    dork.query
+                  )}`;
+                  const key = `dork-${idx}`;
+                  return (
+                    <div
+                      key={key}
+                      className="py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-xs text-[#64748B]">
+                          <span className="font-semibold text-[#0F766E]">
+                            {dork.category}
+                          </span>{' '}
+                          · {dork.title}
+                        </p>
+                        <p className="text-xs font-mono text-[#0F172A] break-all">
+                          {dork.query}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(dork.query, key)}
+                          className="px-3 py-2 text-xs font-medium text-[#475569] border border-[#CBD5E1] hover:bg-[#F8FAFC] rounded-lg inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                        >
+                          {copiedKey === key ? (
+                            <Check className="w-3.5 h-3.5 text-[#0F766E]" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedKey === key
+                            ? t.copied
+                            : language === 'mr'
+                              ? 'कॉपी'
+                              : 'Copy'}
+                        </button>
+                        <a
+                          href={googleUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3.5 py-2 text-xs font-semibold text-[#0F766E] border border-[#0F766E]/30 hover:bg-[#F0FDFA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                          {t.openGoogleSearch}
+                        </a>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          <section className="bg-white border border-[#E2E8F0] rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-bold text-[#0F172A]">{t.leadsTitle}</h2>
+            <div className="divide-y divide-[#F1F5F9]">
+              {dossier.nextInvestigationLeads.map((lead, idx) => {
+                const googleUrl = `https://www.google.com/search?q=${encodeURIComponent(
+                  lead.query
+                )}`;
+                return (
+                  <div
+                    key={idx}
+                    className="py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
                   >
-                    <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                    {t.openGoogleSearch}
-                  </a>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-sm font-semibold text-[#0F172A]">
+                        {lead.title}
+                      </p>
+                      <p className="text-xs text-[#475569]">{lead.purpose}</p>
+                      <p className="text-xs font-mono text-[#64748B] break-all">
+                        {lead.query}
+                      </p>
+                    </div>
+                    <a
+                      href={googleUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 text-xs font-semibold text-[#0F766E] border border-[#0F766E]/30 hover:bg-[#F0FDFA] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start sm:self-center"
+                    >
+                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                      {t.openGoogleSearch}
+                    </a>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Lawful Cyber-Defamation Reporting Guide */}
+          <section className="bg-[#F8FAFC] border border-[#E2E8F0] rounded-xl p-6 space-y-3">
+            <h2 className="text-sm font-bold text-[#0F172A] inline-flex items-center gap-2">
+              <Scale className="w-4 h-4 text-[#0F766E]" aria-hidden="true" />
+              {language === 'mr'
+                ? 'बदनामी किंवा फसवणुकीविरोधात कायदेशीर कार्यवाही मार्गदर्शक'
+                : 'Lawful Action Guide for Online Defamation'}
+            </h2>
+            <ol className="list-decimal list-inside space-y-1.5 text-xs text-[#334155] leading-relaxed">
+              <li>
+                {language === 'mr'
+                  ? 'मूळ पोस्ट, चॅनेल लिंक व स्क्रीनशॉट सुरक्षित ठेवा — या अहवालातील SHA-256 Hash आणि JSON/PDF एक्सपोर्ट पुरावा जतन करण्यासाठी उपयुक्त ठरतात.'
+                  : 'Preserve original URLs, timestamps, and screenshots — use the SHA-256 hash and JSON/PDF export from this dossier to document integrity.'}
+              </li>
+              <li>
+                {language === 'mr'
+                  ? 'संबंधित चॅनेलची थेट तक्रार WhatsApp (In-app Report) आणि YouTube/सोशल मीडिया Grievance Officer कडे नोंदवा.'
+                  : 'File a report directly via WhatsApp in-app reporting and the publisher’s IT Rules 2021 Grievance Officer.'}
+              </li>
+              <li>
+                {language === 'mr'
+                  ? 'बदनामी करणाऱ्या खात्याची खाजगी माहिती कायदेशीररीत्या फक्त सायबर पोलीस किंवा न्यायालयाच्या आदेशाद्वारेच मिळवता येते.'
+                  : 'Non-public account holder records can only be lawfully disclosed to Cyber Police or via court order (never via hacking or tracking links).'}
+              </li>
+            </ol>
+            <div className="pt-1 flex flex-wrap gap-x-5 gap-y-2 text-xs">
+              <a
+                href="https://cybercrime.gov.in"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-[#0F766E] hover:underline inline-flex items-center gap-1"
+              >
+                National Cyber Crime Portal (cybercrime.gov.in)
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+              <span className="text-[#64748B] font-mono">
+                Helpline: 1930
+              </span>
+            </div>
+          </section>
+        </div>
       )}
 
       {/* Embedded Follow-up Deep Research Bar */}

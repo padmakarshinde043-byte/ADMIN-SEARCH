@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Menu } from 'lucide-react';
 import type {
+  DomainIntelResult,
+  EvidenceRecord,
   ExtractedClues,
   FollowUpEntry,
   GroundedSource,
@@ -8,6 +10,7 @@ import type {
   ProgressStage,
   ResearchDepth,
   ResearchDossier,
+  YouTubeInspectionResult,
 } from './types/research';
 import { COPY, LIMIT_POINTS, METHOD_STEPS } from './utils/i18n';
 import { ResearchForm } from './components/ResearchForm';
@@ -106,6 +109,7 @@ export default function App() {
   const [liveSources, setLiveSources] = useState<GroundedSource[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const pendingEvidenceRef = useRef<EvidenceRecord | null>(null);
   const t = COPY[language];
 
   useEffect(() => {
@@ -126,10 +130,12 @@ export default function App() {
     region: string;
     depth: ResearchDepth;
     screenshot: string | null;
+    evidenceRecord?: EvidenceRecord | null;
   }) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    pendingEvidenceRef.current = payload.evidenceRecord ?? null;
 
     setViewMode('investigate');
     setActiveDossier(null);
@@ -162,7 +168,11 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          ...payload,
+          channelQuery: payload.channelQuery,
+          extraHints: payload.extraHints,
+          region: payload.region,
+          depth: payload.depth,
+          screenshot: payload.screenshot,
           language,
         }),
       });
@@ -251,7 +261,12 @@ export default function App() {
         if (Array.isArray(job.sources)) setLiveSources(job.sources);
 
         if (job.status === 'completed' && job.dossier) {
-          const finished = job.dossier;
+          const finished: ResearchDossier = {
+            ...job.dossier,
+            evidenceRecord:
+              pendingEvidenceRef.current ?? job.dossier.evidenceRecord ?? null,
+          };
+          pendingEvidenceRef.current = null;
           setErrorMsg('');
           setNoticeMsg('');
           setActiveDossier(finished);
@@ -327,6 +342,84 @@ export default function App() {
           ? { ...item, followUps: [...(item.followUps || []), entry] }
           : item
       )
+    );
+  };
+
+  const mergeYouTubeResult = (
+    dossier: ResearchDossier,
+    result: YouTubeInspectionResult
+  ): ResearchDossier => {
+    const existingContacts = [...(dossier.publicContacts || [])];
+    const seenVals = new Set(existingContacts.map((c) => c.value.toLowerCase()));
+    const contextLabel = `YouTube About (${result.handle || result.title || 'manual'})`;
+
+    for (const em of result.extractedEmails || []) {
+      const key = em.toLowerCase();
+      if (!seenVals.has(key)) {
+        seenVals.add(key);
+        existingContacts.push({
+          type: 'email',
+          value: em,
+          context: contextLabel,
+          sourceUrl: result.aboutUrl,
+        });
+      }
+    }
+    for (const ph of result.extractedPhones || []) {
+      const key = ph.toLowerCase();
+      if (!seenVals.has(key)) {
+        seenVals.add(key);
+        existingContacts.push({
+          type: 'phone',
+          value: ph,
+          context: contextLabel,
+          sourceUrl: result.aboutUrl,
+        });
+      }
+    }
+
+    const prevYt = (dossier.youtubeInspections || []).filter(
+      (x) => x.aboutUrl !== result.aboutUrl
+    );
+    return {
+      ...dossier,
+      publicContacts: existingContacts,
+      youtubeInspections: [result, ...prevYt],
+    };
+  };
+
+  const handleYouTubeInspected = (
+    dossierId: string,
+    result: YouTubeInspectionResult
+  ) => {
+    setActiveDossier((prev) =>
+      prev && prev.id === dossierId ? mergeYouTubeResult(prev, result) : prev
+    );
+    setHistory((prev) =>
+      prev.map((item) =>
+        item.id === dossierId ? mergeYouTubeResult(item, result) : item
+      )
+    );
+  };
+
+  const handleDomainIntelAdded = (
+    dossierId: string,
+    result: DomainIntelResult
+  ) => {
+    const update = (d: ResearchDossier): ResearchDossier => {
+      const prevDom = (d.domainIntel || []).filter(
+        (x) => x.domain !== result.domain
+      );
+      return {
+        ...d,
+        domainIntel: [result, ...prevDom],
+      };
+    };
+    setActiveDossier((prev) =>
+      prev && prev.id === dossierId ? update(prev) : prev
+    );
+    setHistory((prev) =>
+      prev.map((item) => (item.id === dossierId ? update(item) : item))
     );
   };
 
@@ -565,6 +658,8 @@ export default function App() {
                   language={language}
                   onNewResearch={handleNewResearch}
                   onFollowUpAdded={handleFollowUpAdded}
+                  onYouTubeInspected={handleYouTubeInspected}
+                  onDomainIntelAdded={handleDomainIntelAdded}
                 />
               )}
             </div>

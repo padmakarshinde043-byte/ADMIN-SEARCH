@@ -1669,19 +1669,133 @@ ${verifiedSourcesList || "None found."}`;
     const rawAdmins = Array.isArray(parsedRaw.adminCandidates)
       ? parsedRaw.adminCandidates
       : [];
-    const adminCandidates = rawAdmins.map((a: Record<string, unknown>) => ({
-      ...a,
-      publicProfiles: Array.isArray(a.publicProfiles)
+    const targetNameNorm = cleanSearchTerm(primaryTarget || channelQuery).toLowerCase();
+    const targetHandlesNorm = Array.isArray(extractedClues?.handles)
+      ? (extractedClues.handles as unknown[]).map((h) =>
+          String(h || "").toLowerCase().replace(/^@/, "")
+        )
+      : [];
+    const targetInviteMatch = String(
+      (parsedRaw.channelProfile as Record<string, unknown> | undefined)?.inviteLink ||
+        extractedClues?.inviteLink ||
+        ""
+    ).match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i);
+    const targetInviteId = targetInviteMatch?.[1]?.toLowerCase() || "";
+
+    const adminCandidates = rawAdmins.map((a: Record<string, unknown>) => {
+      const profiles = Array.isArray(a.publicProfiles)
         ? a.publicProfiles.map((p: Record<string, unknown>) => ({
             platform: String(p.platform || ""),
             handle: String(p.handle || ""),
             url: safeUrl(p.url),
           }))
-        : [],
-      sourceUrls: Array.isArray(a.sourceUrls)
+        : [];
+      const srcUrls = Array.isArray(a.sourceUrls)
         ? a.sourceUrls.map((u) => safeUrl(u)).filter(Boolean)
-        : [],
-    }));
+        : [];
+      const evidenceList = Array.isArray(a.supportingEvidence)
+        ? a.supportingEvidence.map((e) => String(e || ""))
+        : [];
+      const combinedText = [
+        a.name,
+        a.role,
+        a.organization,
+        a.confidenceReason,
+        a.publicEmail,
+        a.publicPhone,
+        a.location,
+        ...evidenceList,
+        ...profiles.map((p) => `${p.handle} ${p.url}`),
+        ...srcUrls,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+
+      const targetTokens = targetNameNorm.split(/\s+/).filter((t) => t.length >= 3);
+      const tokenHits = targetTokens.filter((tok) => combinedText.includes(tok));
+      const nameMatched =
+        (targetNameNorm.length >= 3 && combinedText.includes(targetNameNorm)) ||
+        tokenHits.length >= Math.max(1, Math.ceil(targetTokens.length * 0.5));
+      const handleMatched =
+        profiles.some((p) => p.handle.replace(/^@/, "").length >= 2) &&
+        (targetHandlesNorm.some((h) => h && combinedText.includes(h)) ||
+          (tokenHits.length > 0 &&
+            profiles.some((p) =>
+              tokenHits.some((t) => p.handle.toLowerCase().includes(t))
+            )));
+      const reciprocalMatched =
+        (targetInviteId && combinedText.includes(targetInviteId)) ||
+        (combinedText.includes("whatsapp.com/channel") && nameMatched);
+      const bioContactMatched = Boolean(
+        String(a.publicEmail || "").trim() ||
+          String(a.publicPhone || "").trim() ||
+          String(a.location || "").trim()
+      );
+      const corroborationMatched = srcUrls.length >= 2 || a.confidence === "high";
+
+      const breakdown = [
+        {
+          key: "name",
+          labelMr: "नाव व संस्थेची जुळणी",
+          labelEn: "Name & Organization Match",
+          points: nameMatched ? 25 : tokenHits.length > 0 ? 12 : 0,
+          maxPoints: 25,
+          matched: nameMatched,
+          detail: nameMatched
+            ? tokenHits.join(", ") || targetNameNorm
+            : "-",
+        },
+        {
+          key: "handle",
+          labelMr: "समान @handle / ओळख",
+          labelEn: "Shared @handle / Identity",
+          points: handleMatched ? 25 : 0,
+          maxPoints: 25,
+          matched: handleMatched,
+          detail: handleMatched ? profiles.map((p) => p.handle).filter(Boolean).join(", ") : "-",
+        },
+        {
+          key: "reciprocal_link",
+          labelMr: "WhatsApp चॅनेल परस्पर दुवा",
+          labelEn: "Reciprocal WhatsApp Link",
+          points: reciprocalMatched ? 25 : 0,
+          maxPoints: 25,
+          matched: reciprocalMatched,
+          detail: reciprocalMatched ? "WhatsApp link cross-referenced" : "-",
+        },
+        {
+          key: "bio_contact",
+          labelMr: "सार्वजनिक संपर्क व स्थान",
+          labelEn: "Public Contact / Location",
+          points: bioContactMatched ? 15 : 0,
+          maxPoints: 15,
+          matched: bioContactMatched,
+          detail:
+            [a.publicEmail, a.publicPhone, a.location].filter(Boolean).join(" · ") ||
+            "-",
+        },
+        {
+          key: "corroboration",
+          labelMr: "स्वतंत्र स्रोतांचा दुजोरा",
+          labelEn: "Independent Source Corroboration",
+          points: corroborationMatched ? 10 : srcUrls.length === 1 ? 5 : 0,
+          maxPoints: 10,
+          matched: corroborationMatched,
+          detail: `${srcUrls.length} source URLs`,
+        },
+      ];
+      const matchScore = breakdown.reduce((sum, s) => sum + s.points, 0);
+
+      return {
+        ...a,
+        matchScore,
+        matchBreakdown: breakdown,
+        publicProfiles: profiles,
+        sourceUrls: srcUrls,
+      };
+    });
+    adminCandidates.sort((a, b) => (b.matchScore || 0) - (a.matchScore || 0));
 
     const rawContacts = Array.isArray(parsedRaw.publicContacts)
       ? parsedRaw.publicContacts
@@ -1889,6 +2003,696 @@ ${langHint}`,
     const parsed = parseApiError(err, language);
     res.status(parsed.status).json({ error: parsed.message });
   }
+});
+
+// ------------------------------------------------------------------
+// YouTube Public About Metadata Inspector + Manual Paste Analyzer
+// ------------------------------------------------------------------
+function normalizeYouTubeUrl(rawInput: string): {
+  channelUrl: string;
+  aboutUrl: string;
+  handle: string;
+} | null {
+  const input = rawInput.trim();
+  if (!input) return null;
+
+  // Bare @handle
+  if (/^@[A-Za-z0-9_.-]{2,60}$/.test(input)) {
+    const h = input;
+    return {
+      channelUrl: `https://www.youtube.com/${h}`,
+      aboutUrl: `https://www.youtube.com/${h}/about`,
+      handle: h,
+    };
+  }
+
+  // Full YouTube URL only (strict host allowlist to block SSRF)
+  let parsed: URL;
+  try {
+    parsed = new URL(input.startsWith("http") ? input : `https://${input}`);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host !== "youtube.com" &&
+    host !== "www.youtube.com" &&
+    host !== "m.youtube.com"
+  ) {
+    return null;
+  }
+  const cleanedPath = parsed.pathname
+    .replace(/\/(about|videos|shorts|streams|community|playlists|channels)\/?$/i, "")
+    .replace(/\/+$/, "");
+  if (!cleanedPath || cleanedPath === "/") return null;
+  const handleMatch = cleanedPath.match(/^\/(@[A-Za-z0-9_.-]+)/);
+  return {
+    channelUrl: `https://www.youtube.com${cleanedPath}`,
+    aboutUrl: `https://www.youtube.com${cleanedPath}/about`,
+    handle: handleMatch?.[1] || "",
+  };
+}
+
+function extractRegexUnique(text: string, regex: RegExp, limit = 20): string[] {
+  const set = new Set<string>();
+  for (const m of text.matchAll(regex)) {
+    const val = (m[0] || "").trim().replace(/[.,;)>\]"']+$/, "");
+    if (val) set.add(val);
+    if (set.size >= limit) break;
+  }
+  return Array.from(set);
+}
+
+function decodeYouTubeRedirectUrls(htmlOrText: string): string[] {
+  const urls = new Set<string>();
+  for (const m of htmlOrText.matchAll(/https?:\/\/(?:www\.)?youtube\.com\/redirect\?[^"'\\\s<>]+/gi)) {
+    try {
+      const u = new URL(m[0].replace(/\\u0026/g, "&"));
+      const q = u.searchParams.get("q");
+      const safe = safeUrl(q);
+      if (safe) urls.add(safe);
+    } catch {
+      // ignore malformed
+    }
+  }
+  for (const raw of extractUrlsFromText(htmlOrText)) {
+    const lower = raw.toLowerCase();
+    if (
+      !lower.includes("youtube.com/redirect") &&
+      !lower.includes("ytimg.com") &&
+      !lower.includes("googlevideo.com") &&
+      !lower.includes("gstatic.com") &&
+      !lower.includes("googleusercontent.com") &&
+      !lower.includes("googleapis.com") &&
+      !lower.includes("w3.org") &&
+      !lower.includes("schema.org")
+    ) {
+      urls.add(raw);
+    }
+  }
+  return Array.from(urls).slice(0, 25);
+}
+
+function computeYouTubeMatch(params: {
+  targetName: string;
+  targetHandles: string[];
+  targetInviteLink: string;
+  targetDescription: string;
+  ytTitle: string;
+  ytHandle: string;
+  ytDescription: string;
+  externalLinks: string[];
+  extractedEmails: string[];
+  whatsappLinks: string[];
+  country: string;
+}) {
+  const tName = cleanSearchTerm(params.targetName).toLowerCase();
+  const tTokens = tName.split(/\s+/).filter((t) => t.length >= 3);
+  const ytHaystack = [
+    params.ytTitle,
+    params.ytHandle,
+    params.ytDescription,
+    ...params.externalLinks,
+    ...params.extractedEmails,
+    ...params.whatsappLinks,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const tokenHits = tTokens.filter((tok) => ytHaystack.includes(tok));
+  const fullExact = tName.length >= 3 && params.ytTitle.toLowerCase().includes(tName);
+  const namePoints = fullExact
+    ? 25
+    : tTokens.length > 0 && tokenHits.length === tTokens.length
+      ? 22
+      : tokenHits.length > 0
+        ? Math.min(18, Math.round((tokenHits.length / Math.max(1, tTokens.length)) * 20))
+        : 0;
+
+  const cleanYtHandle = params.ytHandle.toLowerCase().replace(/^@/, "");
+  const normTargetHandles = params.targetHandles
+    .map((h) => h.toLowerCase().replace(/^@/, ""))
+    .filter((h) => h.length >= 2);
+  const handleExact = Boolean(
+    cleanYtHandle && normTargetHandles.some((th) => th === cleanYtHandle)
+  );
+  const handleTokenMatch = Boolean(
+    cleanYtHandle && tTokens.some((tok) => cleanYtHandle.includes(tok))
+  );
+  const handlePoints = handleExact ? 25 : handleTokenMatch ? 15 : 0;
+
+  const inviteId = params.targetInviteLink
+    .match(/whatsapp\.com\/channel\/([A-Za-z0-9_-]+)/i)?.[1]
+    ?.toLowerCase();
+  const hasExactWaInvite = Boolean(
+    inviteId &&
+      params.whatsappLinks.some((l) => l.toLowerCase().includes(inviteId))
+  );
+  const hasAnyWaLink = params.whatsappLinks.length > 0;
+  const reciprocalPoints = hasExactWaInvite ? 25 : hasAnyWaLink ? 15 : 0;
+
+  const hasBioOverlap =
+    params.extractedEmails.length > 0 ||
+    params.externalLinks.length > 0 ||
+    Boolean(params.country);
+  const bioPoints =
+    (params.extractedEmails.length > 0 ? 7 : 0) +
+    (params.externalLinks.length > 0 ? 5 : 0) +
+    (params.country ? 3 : 0);
+
+  const hasCorroboration =
+    params.externalLinks.some(
+      (l) =>
+        !l.toLowerCase().includes("youtube.com") &&
+        (l.toLowerCase().includes("instagram.com") ||
+          l.toLowerCase().includes("facebook.com") ||
+          l.toLowerCase().includes("t.me") ||
+          tTokens.some((tok) => l.toLowerCase().includes(tok)))
+    );
+  const corrPoints = hasCorroboration ? 10 : 0;
+
+  const breakdown = [
+    {
+      key: "name",
+      labelMr: "नाव व शब्दांची समानता",
+      labelEn: "Channel Name Similarity",
+      points: namePoints,
+      maxPoints: 25,
+      matched: namePoints >= 15,
+      detail: fullExact
+        ? params.ytTitle
+        : tokenHits.length > 0
+          ? tokenHits.join(", ")
+          : "-",
+    },
+    {
+      key: "handle",
+      labelMr: "समान @handle जुळणी",
+      labelEn: "Shared @handle Match",
+      points: handlePoints,
+      maxPoints: 25,
+      matched: handlePoints >= 15,
+      detail: params.ytHandle || "-",
+    },
+    {
+      key: "reciprocal_link",
+      labelMr: "WhatsApp चॅनेल परस्पर लिंक",
+      labelEn: "Reciprocal WhatsApp Link",
+      points: reciprocalPoints,
+      maxPoints: 25,
+      matched: reciprocalPoints > 0,
+      detail: hasExactWaInvite
+        ? "Exact invite link matched"
+        : hasAnyWaLink
+          ? `${params.whatsappLinks.length} WhatsApp link(s) found`
+          : "-",
+    },
+    {
+      key: "bio_contact",
+      labelMr: "ईमेल, बाह्य लिंक्स व देश",
+      labelEn: "Emails, External Links & Country",
+      points: Math.min(15, bioPoints),
+      maxPoints: 15,
+      matched: hasBioOverlap,
+      detail: `${params.extractedEmails.length} email · ${params.externalLinks.length} links${params.country ? ` · ${params.country}` : ""}`,
+    },
+    {
+      key: "corroboration",
+      labelMr: "समान डोमेन / सोशल दुवे",
+      labelEn: "Linked Domain / Social Proof",
+      points: corrPoints,
+      maxPoints: 10,
+      matched: hasCorroboration,
+      detail: hasCorroboration ? "Cross-platform links detected" : "-",
+    },
+  ];
+  const matchScore = Math.min(
+    100,
+    breakdown.reduce((sum, s) => sum + s.points, 0)
+  );
+  return { matchScore, matchBreakdown: breakdown };
+}
+
+app.post("/api/youtube-inspect", async (req, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  const rawChannel = truncateText(body?.channelUrlOrHandle, 300);
+  const manualPasteText = truncateText(body?.manualPasteText, 12000);
+  const targetChannelName = truncateText(body?.targetChannelName, 200);
+  const targetInviteLink = safeUrl(body?.targetInviteLink);
+  const targetDescription = truncateText(body?.targetDescription, 800);
+  const targetHandles = Array.isArray(body?.targetHandles)
+    ? body.targetHandles.map((h) => truncateText(h, 80)).filter(Boolean)
+    : [];
+  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+
+  const normalized = normalizeYouTubeUrl(rawChannel);
+  if (!normalized && !manualPasteText) {
+    res.status(400).json({
+      error:
+        language === "mr"
+          ? "कृपया वैध YouTube चॅनेल लिंक (youtube.com/@...) किंवा @handle द्या, किंवा About विभागातील मजकूर पेस्ट करा."
+          : "Please enter a valid YouTube channel URL (youtube.com/@...) or @handle, or paste text from the About section.",
+    });
+    return;
+  }
+
+  let title = "";
+  let description = "";
+  let subscribers = "";
+  let country = "";
+  let joined = "";
+  let fetchedLinks: string[] = [];
+  let fetchedSucceeded = false;
+
+  if (normalized) {
+    try {
+      const resp = await fetch(normalized.aboutUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9,mr;q=0.8",
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const html = await resp.text();
+        fetchedSucceeded = true;
+
+        const ogTitle = decodeXmlEntities(
+          html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i)?.[1] ||
+            html.match(/<title>([^<]+)<\/title>/i)?.[1] ||
+            ""
+        ).replace(/\s*-\s*YouTube$/i, "");
+        title = truncateText(ogTitle, 140);
+
+        const descMatch =
+          html.match(/"description"\s*:\s*"((?:\\.|[^"\\]){0,2000})"/)?.[1] ||
+          html.match(/<meta\s+name="description"\s+content="([^"]+)"/i)?.[1] ||
+          "";
+        if (descMatch) {
+          description = truncateText(
+            descMatch
+              .replace(/\\n/g, "\n")
+              .replace(/\\"/g, '"')
+              .replace(/\\\\/g, "\\"),
+            1500
+          );
+        }
+
+        const subMatch = html.match(
+          /"subscriberCountText"\s*:\s*"([^"]{1,60})"/i
+        )?.[1];
+        if (subMatch) subscribers = truncateText(subMatch, 60);
+
+        const countryMatch = html.match(/"country"\s*:\s*"([^"]{2,60})"/)?.[1];
+        if (countryMatch) country = truncateText(countryMatch, 60);
+
+        const joinedMatch = html.match(/Joined\s+[A-Z][a-z]{2,8}\s+\d{1,2},\s+\d{4}/);
+        if (joinedMatch) joined = joinedMatch[0];
+
+        // Extract public redirect external links exposed on YouTube About
+        const redirectMatches = decodeYouTubeRedirectUrls(html).filter(
+          (u) =>
+            !u.toLowerCase().includes("youtube.com") &&
+            !u.toLowerCase().includes("google.com/intl") &&
+            !u.toLowerCase().includes("policies.google.com") &&
+            !u.toLowerCase().includes("support.google.com") &&
+            !u.toLowerCase().includes("accounts.google.com")
+        );
+        fetchedLinks = redirectMatches;
+      }
+    } catch {
+      fetchedSucceeded = false;
+    }
+  }
+
+  // Parse pasted About text (from user's manual browser inspection after CAPTCHA!)
+  const combinedSourceText = [description, manualPasteText].filter(Boolean).join("\n");
+  const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  const phoneRegex = /(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,5}\)?[\s.-]?)?\d{3,5}[\s.-]?\d{4,6}/g;
+
+  const extractedEmails = extractRegexUnique(combinedSourceText, emailRegex, 15).filter(
+    (e) => !e.toLowerCase().includes("example.com") && !e.toLowerCase().endsWith(".png")
+  );
+  const extractedPhones = extractRegexUnique(
+    manualPasteText || description,
+    phoneRegex,
+    10
+  ).filter((p) => p.replace(/\D/g, "").length >= 10 && p.replace(/\D/g, "").length <= 13);
+
+  const manualUrls = manualPasteText ? decodeYouTubeRedirectUrls(manualPasteText) : [];
+  const allExternalLinks = Array.from(new Set([...manualUrls, ...fetchedLinks])).slice(0, 25);
+
+  const whatsappLinks = allExternalLinks.filter(
+    (u) =>
+      u.toLowerCase().includes("whatsapp.com/channel") ||
+      u.toLowerCase().includes("chat.whatsapp.com") ||
+      u.toLowerCase().includes("wa.me/")
+  );
+  const socialLinks = allExternalLinks.filter((u) => {
+    const l = u.toLowerCase();
+    return (
+      l.includes("instagram.com") ||
+      l.includes("facebook.com") ||
+      l.includes("fb.com") ||
+      l.includes("t.me/") ||
+      l.includes("telegram.me") ||
+      l.includes("x.com/") ||
+      l.includes("twitter.com/") ||
+      l.includes("linkedin.com/")
+    );
+  });
+
+  if (!country && manualPasteText) {
+    const indiaMatch = manualPasteText.match(/\b(India|Maharashtra|Pune|Mumbai|Nagpur|Nashik|Thane|भारत)\b/i);
+    if (indiaMatch) country = indiaMatch[1];
+  }
+
+  const { matchScore, matchBreakdown } = computeYouTubeMatch({
+    targetName: targetChannelName,
+    targetHandles,
+    targetInviteLink,
+    targetDescription,
+    ytTitle: title || normalized?.handle || "",
+    ytHandle: normalized?.handle || "",
+    ytDescription: combinedSourceText,
+    externalLinks: allExternalLinks,
+    extractedEmails,
+    whatsappLinks,
+    country,
+  });
+
+  const source =
+    fetchedSucceeded && manualPasteText
+      ? "combined"
+      : manualPasteText
+        ? "manual_paste"
+        : "public_fetch";
+
+  const note =
+    language === "mr"
+      ? fetchedSucceeded && !manualPasteText
+        ? "सार्वजनिक YouTube About पृष्ठ तपासले. व्यवसायिक ईमेल YouTube ने मानवी पडताळणी (CAPTCHA) मागे ठेवला असल्याने, वरील 'About पृष्ठ उघडा' बटणावरून पाहून मजकूर खाली पेस्ट केल्यास अचूकता आणखी वाढेल."
+        : manualPasteText
+          ? "तुम्ही पेस्ट केलेल्या About मजकुरातील ईमेल, फोन, WhatsApp लिंक व सोशल दुवे यशस्वीपणे विश्लेषित केले आहेत."
+          : "YouTube ने स्वयंचलित वाचन मर्यादित केले. कृपया 'About पृष्ठ उघडा' वर क्लिक करून माहिती कॉपी करा व खाली पेस्ट करा."
+      : fetchedSucceeded && !manualPasteText
+        ? "Fetched public YouTube About metadata. Business emails sit behind Google's human CAPTCHA — click 'Open About Page', verify manually, and paste the text below to boost match accuracy."
+        : manualPasteText
+          ? "Analyzed your pasted About text and extracted emails, public phones, WhatsApp links, and social profiles."
+          : "YouTube limited automated metadata fetching. Open the About page in your browser, copy the details, and paste them below.";
+
+  res.json({
+    channelUrl: normalized?.channelUrl || "",
+    aboutUrl: normalized?.aboutUrl || "",
+    title: title || normalized?.handle || "YouTube Channel",
+    handle: normalized?.handle || "",
+    description: description.slice(0, 1000),
+    subscribers,
+    country,
+    joined,
+    externalLinks: allExternalLinks,
+    extractedEmails,
+    extractedPhones,
+    whatsappLinks,
+    socialLinks,
+    matchScore,
+    matchBreakdown,
+    source,
+    inspectedAt: new Date().toISOString(),
+    note,
+  });
+});
+
+// ------------------------------------------------------------------
+// Domain Public RDAP & SSL Certificate Transparency (crt.sh) Lookup
+// ------------------------------------------------------------------
+function normalizePublicDomain(rawInput: string): string | null {
+  const input = rawInput.trim().toLowerCase();
+  if (!input) return null;
+  let host = input;
+  if (input.includes("://")) {
+    try {
+      host = new URL(input).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  } else {
+    host = input.split("/")[0].split(":")[0];
+  }
+  host = host.replace(/^www\./, "");
+
+  // Reject IP addresses, localhost, internal TLDs (SSRF prevention)
+  if (
+    /^[\d.]+$/.test(host) ||
+    host.includes(":") ||
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".localhost")
+  ) {
+    return null;
+  }
+  if (
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+      host
+    )
+  ) {
+    return null;
+  }
+  return host;
+}
+
+app.post("/api/domain-intel", async (req, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  const domain = normalizePublicDomain(truncateText(body?.domain, 200));
+  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+
+  if (!domain) {
+    res.status(400).json({
+      error:
+        language === "mr"
+          ? "कृपया वैध सार्वजनिक डोमेन नाव किंवा वेबसाइट लिंक द्या (उदा. lokmat.com)."
+          : "Please enter a valid public domain name or website URL (e.g. lokmat.com).",
+    });
+    return;
+  }
+
+  let registrar = "";
+  let createdDate = "";
+  let expiryDate = "";
+  let updatedDate = "";
+  let status: string[] = [];
+  let nameservers: string[] = [];
+  let registrantOrg = "";
+  let subdomains: string[] = [];
+
+  // Pick authoritative public RDAP server by TLD (avoids Cloudflare challenges on rdap.org)
+  const tld = domain.split(".").pop()?.toLowerCase() || "";
+  const rdapCandidates: string[] = [];
+  if (tld === "com") rdapCandidates.push(`https://rdap.verisign.com/com/v1/domain/${encodeURIComponent(domain)}`);
+  else if (tld === "net") rdapCandidates.push(`https://rdap.verisign.com/net/v1/domain/${encodeURIComponent(domain)}`);
+  else if (tld === "org") rdapCandidates.push(`https://rdap.publicinterestregistry.org/rdap/domain/${encodeURIComponent(domain)}`);
+  else if (tld === "in") rdapCandidates.push(`https://rdap.nixiregistry.in/rdap/domain/${encodeURIComponent(domain)}`);
+  else if (["info", "news", "media", "live", "today"].includes(tld)) {
+    rdapCandidates.push(`https://rdap.identitydigital.services/rdap/domain/${encodeURIComponent(domain)}`);
+  }
+  rdapCandidates.push(`https://rdap.org/domain/${encodeURIComponent(domain)}`);
+
+  const fetchRdap = async () => {
+    for (const url of rdapCandidates) {
+      try {
+        const resp = await fetch(url, {
+          headers: { Accept: "application/rdap+json, application/json" },
+          signal: AbortSignal.timeout(7000),
+        });
+        if (resp.ok && (resp.headers.get("content-type") || "").includes("json")) {
+          return await resp.json();
+        }
+      } catch {
+        // try next RDAP endpoint
+      }
+    }
+    return null;
+  };
+
+  // Parallel public RDAP + Google DoH NS + Certspotter CT + HackerTarget hostsearch + crt.sh
+  const [rdapRes, nsRes, certspotterRes, htRes, crtRes] = await Promise.allSettled([
+    fetchRdap(),
+    fetch(`https://dns.google/resolve?name=${encodeURIComponent(domain)}&type=NS`, {
+      signal: AbortSignal.timeout(5000),
+    }),
+    fetch(
+      `https://api.certspotter.com/v1/issuances?domain=${encodeURIComponent(domain)}&include_subdomains=true&expand=dns_names`,
+      {
+        headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+        signal: AbortSignal.timeout(6500),
+      }
+    ),
+    fetch(
+      `https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(domain)}`,
+      {
+        headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+        signal: AbortSignal.timeout(6500),
+      }
+    ),
+    fetch(
+      `https://crt.sh/?q=${encodeURIComponent(`%.${domain}`)}&output=json`,
+      {
+        headers: { "User-Agent": "ShodhakOSINTResearch/1.0" },
+        signal: AbortSignal.timeout(6500),
+      }
+    ),
+  ]);
+
+  if (rdapRes.status === "fulfilled" && rdapRes.value) {
+    try {
+      const rdap = rdapRes.value as {
+        status?: string[];
+        nameservers?: Array<{ ldhName?: string }>;
+        events?: Array<{ eventAction?: string; eventDate?: string }>;
+        entities?: Array<{
+          roles?: string[];
+          vcardArray?: unknown[];
+        }>;
+      };
+      status = Array.isArray(rdap.status) ? rdap.status.slice(0, 6) : [];
+      nameservers = Array.isArray(rdap.nameservers)
+        ? rdap.nameservers
+            .map((ns) => String(ns?.ldhName || "").toLowerCase().replace(/\.$/, ""))
+            .filter(Boolean)
+            .slice(0, 6)
+        : [];
+      for (const ev of rdap.events || []) {
+        if (ev.eventAction === "registration" && ev.eventDate) {
+          createdDate = ev.eventDate.slice(0, 10);
+        } else if (ev.eventAction === "expiration" && ev.eventDate) {
+          expiryDate = ev.eventDate.slice(0, 10);
+        } else if (ev.eventAction === "last changed" && ev.eventDate) {
+          updatedDate = ev.eventDate.slice(0, 10);
+        }
+      }
+      for (const ent of rdap.entities || []) {
+        const roles = Array.isArray(ent.roles) ? ent.roles : [];
+        const vcard = Array.isArray(ent.vcardArray?.[1])
+          ? (ent.vcardArray[1] as Array<unknown[]>)
+          : [];
+        const fnRow = vcard.find((row) => row?.[0] === "fn");
+        const orgRow = vcard.find((row) => row?.[0] === "org");
+        const label = String(orgRow?.[3] || fnRow?.[3] || "").trim();
+        if (roles.includes("registrar") && label && !registrar) {
+          registrar = truncateText(label, 120);
+        }
+        if (roles.includes("registrant") && label && !registrantOrg) {
+          registrantOrg = truncateText(label, 120);
+        }
+      }
+    } catch {
+      // ignore RDAP parse issue
+    }
+  }
+
+  // Fallback NS records via Google DoH if RDAP omitted them
+  if (nameservers.length === 0 && nsRes.status === "fulfilled" && nsRes.value.ok) {
+    try {
+      const dnsData = (await nsRes.value.json()) as {
+        Answer?: Array<{ data?: string }>;
+      };
+      nameservers = (dnsData.Answer || [])
+        .map((a) => String(a?.data || "").toLowerCase().replace(/\.$/, ""))
+        .filter(Boolean)
+        .slice(0, 6);
+    } catch {
+      // ignore DoH parse issue
+    }
+  }
+
+  const subSet = new Set<string>();
+  const addSub = (raw: string) => {
+    const clean = raw.trim().toLowerCase().replace(/^\*\./, "");
+    if (clean.endsWith(`.${domain}`) && clean !== domain && /^[a-z0-9.-]+$/.test(clean)) {
+      subSet.add(clean);
+    }
+  };
+
+  if (certspotterRes.status === "fulfilled" && certspotterRes.value.ok) {
+    try {
+      const certs = (await certspotterRes.value.json()) as Array<{
+        dns_names?: string[];
+      }>;
+      for (const c of Array.isArray(certs) ? certs.slice(0, 200) : []) {
+        for (const n of c?.dns_names || []) {
+          addSub(String(n));
+          if (subSet.size >= 25) break;
+        }
+        if (subSet.size >= 25) break;
+      }
+    } catch {
+      // ignore certspotter parse issue
+    }
+  }
+
+  if (htRes.status === "fulfilled" && htRes.value.ok) {
+    try {
+      const text = await htRes.value.text();
+      if (!/error|API count exceeded/i.test(text)) {
+        for (const line of text.split(/\r?\n/)) {
+          const host = line.split(",")[0];
+          if (host) addSub(host);
+          if (subSet.size >= 25) break;
+        }
+      }
+    } catch {
+      // ignore hostsearch parse issue
+    }
+  }
+
+  if (subSet.size < 25 && crtRes.status === "fulfilled" && crtRes.value.ok) {
+    try {
+      const certs = (await crtRes.value.json()) as Array<{
+        name_value?: string;
+      }>;
+      for (const c of Array.isArray(certs) ? certs.slice(0, 300) : []) {
+        const rawNames = String(c?.name_value || "").split("\n");
+        for (const n of rawNames) {
+          addSub(n);
+          if (subSet.size >= 25) break;
+        }
+        if (subSet.size >= 25) break;
+      }
+    } catch {
+      // ignore crt.sh parse issue
+    }
+  }
+
+  subdomains = Array.from(subSet).sort().slice(0, 25);
+
+  const complianceLinks = [
+    { label: "About Us", url: `https://${domain}/about` },
+    { label: "Contact Us", url: `https://${domain}/contact` },
+    { label: "Privacy Policy", url: `https://${domain}/privacy-policy` },
+    { label: "Grievance / Legal", url: `https://${domain}/grievance` },
+  ];
+
+  const note =
+    language === "mr"
+      ? "RDAP ही अधिकृत सार्वजनिक डोमेन नोंदणी प्रणाली आहे आणि crt.sh सार्वजनिक SSL प्रमाणपत्रांवरून सबडोमेन्स दर्शवते. खाजगी मालकाचे नाव बहुतांश वेळा गोपनीयता धोरणामुळे (GDPR/Privacy) लपवलेले असते; अशावेळी 'Grievance / Contact Us' पृष्ठ तपासा."
+      : "RDAP is the official public domain registry protocol and crt.sh lists subdomains from public SSL Certificate Transparency logs. Registrant names are often redacted by domain privacy; check the Contact / Grievance Officer links for publisher disclosures.";
+
+  res.json({
+    domain,
+    registrar,
+    createdDate,
+    expiryDate,
+    updatedDate,
+    status,
+    nameservers,
+    registrantOrg,
+    subdomains,
+    complianceLinks,
+    inspectedAt: new Date().toISOString(),
+    note,
+  });
 });
 
 async function startServer() {

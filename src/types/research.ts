@@ -28,12 +28,71 @@ export interface GroundedSource {
   snippet?: string;
 }
 
+export interface MatchSignal {
+  key: 'name' | 'handle' | 'reciprocal_link' | 'bio_contact' | 'corroboration';
+  labelMr: string;
+  labelEn: string;
+  points: number;
+  maxPoints: number;
+  matched: boolean;
+  detail: string;
+}
+
+export interface EvidenceRecord {
+  sha256: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  capturedAt: string;
+}
+
+export interface YouTubeInspectionResult {
+  channelUrl: string;
+  aboutUrl: string;
+  title: string;
+  handle: string;
+  description: string;
+  subscribers: string;
+  country: string;
+  joined: string;
+  externalLinks: string[];
+  extractedEmails: string[];
+  extractedPhones: string[];
+  whatsappLinks: string[];
+  socialLinks: string[];
+  matchScore: number;
+  matchBreakdown: MatchSignal[];
+  rawPastedAnalysis?: string;
+  source: 'public_fetch' | 'manual_paste' | 'combined';
+  inspectedAt: string;
+  note: string;
+}
+
+export interface DomainIntelResult {
+  domain: string;
+  registrar: string;
+  createdDate: string;
+  expiryDate: string;
+  updatedDate: string;
+  status: string[];
+  nameservers: string[];
+  registrantOrg: string;
+  subdomains: string[];
+  complianceLinks: { label: string; url: string }[];
+  inspectedAt: string;
+  note: string;
+}
+
 export interface AdminCandidate {
   name: string;
   role: string;
   organization: string;
   confidence: ConfidenceLevel;
   confidenceReason: string;
+  matchScore?: number;
+  matchBreakdown?: MatchSignal[];
   location: string;
   publicEmail: string;
   publicPhone: string;
@@ -105,6 +164,7 @@ export interface ResearchDossier {
   depth: ResearchDepth;
   queryInput: string;
   hadScreenshot: boolean;
+  evidenceRecord?: EvidenceRecord | null;
   executiveSummary: string;
   channelProfile: {
     name: string;
@@ -134,6 +194,8 @@ export interface ResearchDossier {
   allSources: GroundedSource[];
   followUps?: FollowUpEntry[];
   warnings?: string[];
+  youtubeInspections?: YouTubeInspectionResult[];
+  domainIntel?: DomainIntelResult[];
 }
 
 export interface FollowUpEntry {
