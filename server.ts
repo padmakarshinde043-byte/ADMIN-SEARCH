@@ -215,15 +215,114 @@ function extractQueriesAndSources(
   };
 }
 
+function extractRawErrorInfo(err: unknown): {
+  statusCode: number | null;
+  message: string;
+} {
+  if (!err || typeof err !== "object") {
+    return { statusCode: null, message: String(err ?? "") };
+  }
+  const obj = err as Record<string, unknown>;
+  const dataDollar = obj["data$"] as Record<string, unknown> | undefined;
+  const httpMeta = dataDollar?.httpMeta as Record<string, unknown> | undefined;
+  const response = httpMeta?.response as Record<string, unknown> | undefined;
+  const innerErr = dataDollar?.error;
+
+  const statusCode =
+    typeof obj.statusCode === "number"
+      ? obj.statusCode
+      : typeof obj.status === "number"
+        ? obj.status
+        : typeof response?.status === "number"
+          ? response.status
+          : null;
+
+  let message = "";
+  if (typeof innerErr === "string" && innerErr.trim()) {
+    message = innerErr.trim();
+  } else if (innerErr && typeof innerErr === "object") {
+    const ie = innerErr as Record<string, unknown>;
+    if (typeof ie.message === "string" && ie.message.trim()) {
+      message = ie.message.trim();
+    } else {
+      try {
+        message = JSON.stringify(innerErr);
+      } catch {
+        message = "";
+      }
+    }
+  }
+  if (!message && typeof obj.message === "string") {
+    message = obj.message.trim();
+  }
+  return { statusCode, message };
+}
+
+function isQuotaError(err: unknown): boolean {
+  const { statusCode, message } = extractRawErrorInfo(err);
+  const lower = message.toLowerCase();
+  return (
+    statusCode === 429 ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("429") ||
+    lower.includes("exceeded your current quota") ||
+    lower.includes("rate limit")
+  );
+}
+
+function isTransientError(err: unknown): boolean {
+  const { statusCode, message } = extractRawErrorInfo(err);
+  const lower = message.toLowerCase();
+  return (
+    statusCode === 503 ||
+    statusCode === 502 ||
+    statusCode === 504 ||
+    lower.includes("unavailable") ||
+    lower.includes("overloaded") ||
+    lower.includes("deadline")
+  );
+}
+
+function extractUrlsFromText(text: string): string[] {
+  const matches = text.match(/https?:\/\/[^\s"'<>)\]]+/gi) || [];
+  const out = new Set<string>();
+  for (const m of matches) {
+    const clean = safeUrl(m.replace(/[.,;!?]+$/, ""));
+    if (clean) out.add(clean);
+  }
+  return Array.from(out);
+}
+
+async function callWithRetry<T>(
+  fn: () => Promise<T>,
+  attempts = 2,
+  delayMs = 1200
+): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (i < attempts - 1 && isTransientError(err)) {
+        await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 function parseApiError(err: unknown, lang: string): {
   status: number;
   message: string;
 } {
-  const rawMsg =
-    err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const { statusCode, message: rawMsg } = extractRawErrorInfo(err);
   const lower = rawMsg.toLowerCase();
 
   if (
+    statusCode === 403 ||
     lower.includes("api_key_invalid") ||
     lower.includes("permission_denied") ||
     lower.includes("api key")
@@ -236,13 +335,13 @@ function parseApiError(err: unknown, lang: string): {
           : "Gemini API key is missing or invalid. Please check your key in Settings > Secrets.",
     };
   }
-  if (lower.includes("resource_exhausted") || lower.includes("429")) {
+  if (isQuotaError(err)) {
     return {
       status: 429,
       message:
         lang === "mr"
-          ? "सध्या API कोटा मर्यादा पूर्ण झाली आहे. कृपया काही वेळानंतर पुन्हा प्रयत्न करा."
-          : "API quota limit reached (429). Please wait a moment and try again.",
+          ? "सध्याच्या API की वर Google Search कोटा मर्यादा (429) पूर्ण झाली आहे. थेट वेब शोधासाठी Settings > Secrets मध्ये बिलिंग-सक्षम (Paid) API की निवडा, किंवा तात्पुरते थेट चॅनेलचा स्क्रीनशॉट / वेबसाइट लिंक देऊन तपासणी करा."
+          : "Google Search grounding quota limit (429) was reached on the current API key. Select a billing-enabled API key in Settings > Secrets for live web search, or upload a screenshot / paste a direct URL to analyze immediately.",
     };
   }
   if (lower.includes("timeout") || lower.includes("aborted")) {
@@ -315,8 +414,10 @@ app.post("/api/research", async (req, res) => {
   res.flushHeaders?.();
 
   let clientClosed = false;
-  req.on("close", () => {
-    clientClosed = true;
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
   });
 
   const emit = (payload: Record<string, unknown>) => {
@@ -530,43 +631,101 @@ PERFORM MULTI-ANGLE GOOGLE SEARCHES covering:
 
 Return a comprehensive, strictly evidence-backed research memorandum listing EVERY discovered URL, social profile, organization, candidate admin/founder/editor name, public contact detail, and exact evidence showing how each connects to the target WhatsApp channel.`;
 
-    const discoverInteraction = await ai.interactions.create({
-      model: MODEL,
-      store: false,
-      tools: [{ type: "google_search" }],
-      generation_config: { thinking_level: "high" },
-      input: discoveryPrompt,
-    });
+    const warnings: string[] = [];
+    let searchQuotaLimited = false;
+    let discoveryData: { queries: string[]; sources: SourceItem[]; text: string } = {
+      queries: [],
+      sources: [],
+      text: "",
+    };
 
-    const discoveryData = extractQueriesAndSources(
-      discoverInteraction,
-      "discover"
+    // Collect explicit URLs provided by user or screenshot clues
+    const explicitUrls = Array.from(
+      new Set([
+        ...extractUrlsFromText(channelQuery),
+        ...extractUrlsFromText(extraHints),
+        ...(Array.isArray(extractedClues?.urls)
+          ? (extractedClues.urls as unknown[]).map((u) => safeUrl(u)).filter(Boolean)
+          : []),
+        ...(extractedClues?.inviteLink ? [safeUrl(extractedClues.inviteLink)].filter(Boolean) : []),
+      ])
     );
-    registerFindings(discoveryData.queries, discoveryData.sources);
 
-    emit({
-      type: "stage",
-      stage: "discover",
-      status: "done",
-      label:
-        language === "mr"
-          ? "टप्पा २ पूर्ण: वेब व सोशल दुवे सापडले"
-          : "Stage 2 Complete: Web & Social Leads Found",
-      detail:
-        language === "mr"
-          ? `${discoveryData.queries.length} शोध क्वेरी · ${discoveryData.sources.length} सार्वजनिक स्रोत`
-          : `${discoveryData.queries.length} search queries · ${discoveryData.sources.length} public sources`,
-      queries: discoveryData.queries,
-      sourcesFound: discoveryData.sources.length,
-    });
+    try {
+      const discoverInteraction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL,
+          store: false,
+          tools: [{ type: "google_search" }],
+          generation_config: { thinking_level: "medium" },
+          input: discoveryPrompt,
+        })
+      );
+
+      discoveryData = extractQueriesAndSources(discoverInteraction, "discover");
+      registerFindings(discoveryData.queries, discoveryData.sources);
+
+      emit({
+        type: "stage",
+        stage: "discover",
+        status: "done",
+        label:
+          language === "mr"
+            ? "टप्पा २ पूर्ण: वेब व सोशल दुवे सापडले"
+            : "Stage 2 Complete: Web & Social Leads Found",
+        detail:
+          language === "mr"
+            ? `${discoveryData.queries.length} शोध क्वेरी · ${discoveryData.sources.length} सार्वजनिक स्रोत`
+            : `${discoveryData.queries.length} search queries · ${discoveryData.sources.length} public sources`,
+        queries: discoveryData.queries,
+        sourcesFound: discoveryData.sources.length,
+      });
+    } catch (searchErr) {
+      const errInfo = extractRawErrorInfo(searchErr);
+      console.error(
+        `Stage 2 google_search failed (status=${errInfo.statusCode ?? "unknown"}): ${truncateText(errInfo.message, 180)}`
+      );
+
+      if (isQuotaError(searchErr) && (screenshot || explicitUrls.length > 0)) {
+        searchQuotaLimited = true;
+        const warnMsg =
+          language === "mr"
+            ? "सध्याच्या API की वर Google Search कोटा मर्यादा (429) पूर्ण झाल्यामुळे थेट वेब सर्च उपलब्ध नाही. त्यामुळे हा अहवाल तुमच्या स्क्रीनशॉटमधील संकेत आणि दिलेल्या लिंकच्या प्रत्यक्ष पृष्ठ तपासणीवर आधारित आहे. संपूर्ण वेब शोधासाठी Settings > Secrets मध्ये बिलिंग-सक्षम API की निवडा."
+            : "Google Search grounding hit its quota limit (429) on the current API key. This report uses verified clues from your screenshot and direct URL inspection instead. Select a billing-enabled API key in Settings > Secrets for full live web search.";
+        warnings.push(warnMsg);
+        emit({ type: "warning", warning: warnMsg });
+        emit({
+          type: "stage",
+          stage: "discover",
+          status: "skipped",
+          label:
+            language === "mr"
+              ? "टप्पा २: Google Search कोटा मर्यादा (429)"
+              : "Stage 2: Google Search Quota Reached (429)",
+          detail:
+            language === "mr"
+              ? "उपलब्ध स्क्रीनशॉट संकेत व थेट लिंक तपासणीकडे पुढे जात आहे."
+              : "Continuing with extracted screenshot clues and direct URL inspection.",
+        });
+      } else {
+        throw searchErr;
+      }
+    }
 
     if (clientClosed) return;
 
     // ------------------------------------------------------------------
-    // STAGE 3: Deep Entity Correlation & URL Inspection (Deep Mode)
+    // STAGE 3: Direct URL Context Inspection & Entity Correlation
     // ------------------------------------------------------------------
     let correlationText = "";
-    if (depth === "deep") {
+    const urlsToInspect = Array.from(
+      new Set([
+        ...explicitUrls,
+        ...Array.from(allSourcesMap.values()).map((s) => s.url),
+      ])
+    ).slice(0, 8);
+
+    if ((depth === "deep" || searchQuotaLimited) && urlsToInspect.length > 0) {
       emit({
         type: "stage",
         stage: "correlate",
@@ -577,68 +736,84 @@ Return a comprehensive, strictly evidence-backed research memorandum listing EVE
             : "Stage 3: Deep Entity Correlation & Page Inspection",
         detail:
           language === "mr"
-            ? "संभाव्य अ‍ॅडमिनची नावे, वेबसाइटचे About/Contact/Privacy पृष्ठे, संस्था मालकी आणि लिंक पडताळत आहे..."
-            : "Cross-referencing candidate names, About/Contact/Privacy pages, domain ownership mentions, and affiliations...",
+            ? "सापडलेल्या अधिकृत लिंक व वेबसाइटची पृष्ठे थेट वाचून अ‍ॅडमिन/संस्था पडताळत आहे..."
+            : "Inspecting discovered official URLs directly to verify ownership, editor credits, and public contacts...",
       });
 
-      const candidateUrls = Array.from(allSourcesMap.values())
-        .slice(0, 10)
-        .map((s) => `- ${s.title}: ${s.url}`)
+      const candidateUrlsText = urlsToInspect
+        .map((u) => `- ${u}`)
         .join("\n");
 
-      const correlationPrompt = `You are conducting Phase 2 (Deep Verification & Entity Correlation) of an OSINT investigation for the WhatsApp Channel "${primaryTarget}".
+      const correlationPrompt = `You are conducting Phase 2 (Direct URL Verification & Entity Correlation) of an OSINT investigation for the WhatsApp Channel "${primaryTarget}".
 
 Phase 1 Discovery Findings:
-${discoveryData.text.slice(0, 7500)}
+${discoveryData.text ? discoveryData.text.slice(0, 6500) : "Skipped due to search quota; rely strictly on URL Context below and Screenshot Clues."}
 
-Top Discovered URLs to inspect or cross-reference:
-${candidateUrls || "None discovered yet"}
+Screenshot Clues:
+${cluesSummary}
+
+URLs to inspect directly with URL Context:
+${candidateUrlsText}
 
 Extra user hints: "${extraHints || "None"}"
 
-YOUR DEEP RESEARCH MISSION:
-1. Perform targeted follow-up Google Searches on every promising person name, organization name, domain name, email, phone number, handle, or brand mentioned in Phase 1.
-2. Use URL Context to inspect the most relevant official pages (About Us, Contact Us, Privacy Policy, Terms, Press, Author/Editor bios, or channel directory pages) to uncover:
-   - Who officially owns, founded, edits, or administers the channel/media outlet/brand
-   - Publisher / legal entity / company / trust / registration details publicly listed
-   - Official grievance officer / editor-in-chief / admin contact email or phone number
-   - Linked YouTube/Instagram/X/Facebook/LinkedIn personal profiles of the founder/owner/admin
-   - City, district, state, or registered office address publicly posted
-3. Double-check for false positives (different channels with similar names!) and explicitly distinguish exact matches vs. possible/unrelated matches.
-4. Suggest 4–6 actionable Google search queries ("Google Dorks") the user can run themselves for even deeper follow-up.
-
+YOUR MISSION:
+1. Use URL Context to inspect these URLs directly (checking About, Contact, Privacy Policy, bio, publisher/editor credits, linked social profiles, location, email, or phone publicly posted).
+2. Double-check for false positives and distinguish exact matches vs. unrelated pages.
+3. Suggest 4–6 actionable Google search queries ("Google Dorks") the user can run themselves for deeper follow-up.
 Stay 100% factual and grounded. Clearly mark every claim with its supporting URL or state explicitly when no public admin identity exists.`;
 
-      const correlateInteraction = await ai.interactions.create({
-        model: MODEL,
-        store: false,
-        tools: [{ type: "google_search" }, { type: "url_context" }],
-        generation_config: { thinking_level: "high" },
-        input: correlationPrompt,
-      });
+      try {
+        const correlateInteraction = await callWithRetry(() =>
+          ai.interactions.create({
+            model: MODEL,
+            store: false,
+            tools: [{ type: "url_context" }],
+            generation_config: { thinking_level: "medium" },
+            input: correlationPrompt,
+          })
+        );
 
-      const correlateData = extractQueriesAndSources(
-        correlateInteraction,
-        "correlate"
-      );
-      correlationText = correlateData.text;
-      registerFindings(correlateData.queries, correlateData.sources);
+        const correlateData = extractQueriesAndSources(
+          correlateInteraction,
+          "correlate"
+        );
+        correlationText = correlateData.text;
+        registerFindings(correlateData.queries, correlateData.sources);
 
-      emit({
-        type: "stage",
-        stage: "correlate",
-        status: "done",
-        label:
-          language === "mr"
-            ? "टप्पा ३ पूर्ण: सखोल पडताळणी झाली"
-            : "Stage 3 Complete: Deep Correlation Verified",
-        detail:
-          language === "mr"
-            ? `एकूण ${allQueries.size} शोध क्वेरी · ${allSourcesMap.size} पडताळलेले स्रोत`
-            : `Total ${allQueries.size} search queries · ${allSourcesMap.size} verified sources`,
-        queries: correlateData.queries,
-        sourcesFound: allSourcesMap.size,
-      });
+        emit({
+          type: "stage",
+          stage: "correlate",
+          status: "done",
+          label:
+            language === "mr"
+              ? "टप्पा ३ पूर्ण: पृष्ठ पडताळणी झाली"
+              : "Stage 3 Complete: Direct Page Verification Done",
+          detail:
+            language === "mr"
+              ? `${allSourcesMap.size} पडताळलेले स्रोत`
+              : `${allSourcesMap.size} verified sources`,
+          sourcesFound: allSourcesMap.size,
+        });
+      } catch (corrErr) {
+        const errInfo = extractRawErrorInfo(corrErr);
+        console.error(
+          `Stage 3 url_context failed (status=${errInfo.statusCode ?? "unknown"}): ${truncateText(errInfo.message, 180)}`
+        );
+        emit({
+          type: "stage",
+          stage: "correlate",
+          status: "skipped",
+          label:
+            language === "mr"
+              ? "टप्पा ३: पृष्ठ तपासणी अपूर्ण"
+              : "Stage 3: Direct Page Inspection Skipped",
+          detail:
+            language === "mr"
+              ? "आतापर्यंत मिळालेल्या पुराव्यांवर आधारित अहवाल तयार करत आहे."
+              : "Compiling dossier from clues and findings collected so far.",
+        });
+      }
     } else {
       emit({
         type: "stage",
@@ -646,12 +821,16 @@ Stay 100% factual and grounded. Clearly mark every claim with its supporting URL
         status: "skipped",
         label:
           language === "mr"
-            ? "टप्पा ३: मानक मोडमध्ये वगळला"
-            : "Stage 3: Skipped in Standard Mode",
+            ? "टप्पा ३: वगळला"
+            : "Stage 3: Skipped",
         detail:
           language === "mr"
-            ? "अधिक सखोल पडताळणीसाठी 'सखोल डीप रिसर्च' निवडा."
-            : "Select Deep Research mode for multi-hop entity & page inspection.",
+            ? depth === "standard"
+              ? "अधिक सखोल पडताळणीसाठी 'सखोल डीप रिसर्च' निवडा."
+              : "थेट तपासण्यासाठी कोणतीही बाह्य लिंक उपलब्ध नाही."
+            : depth === "standard"
+              ? "Select Deep Research mode for direct page inspection."
+              : "No external URLs available to inspect directly.",
       });
     }
 
@@ -1070,6 +1249,7 @@ ${verifiedSourcesList || "None found."}`;
       searchQueries: Array.from(allQueries),
       allSources: Array.from(allSourcesMap.values()),
       followUps: [],
+      warnings,
     };
 
     emit({
@@ -1089,7 +1269,10 @@ ${verifiedSourcesList || "None found."}`;
     emit({ type: "complete", dossier });
     res.end();
   } catch (err) {
-    console.error("Research pipeline error:", err);
+    const info = extractRawErrorInfo(err);
+    console.error(
+      `Research pipeline error (status=${info.statusCode ?? "unknown"}): ${truncateText(info.message, 220)}`
+    );
     const parsed = parseApiError(err, language);
     emit({ type: "error", error: parsed.message });
     res.end();
@@ -1129,12 +1312,17 @@ app.post("/api/followup", async (req, res) => {
         ? "Respond in clear, professional Marathi (Devanagari). Keep names, URLs, emails, and handles exact."
         : "Respond in crisp, objective English.";
 
-    const interaction = await ai.interactions.create({
-      model: MODEL,
-      store: false,
-      tools: [{ type: "google_search" }, { type: "url_context" }],
-      generation_config: { thinking_level: "high" },
-      input: `You are continuing an OSINT web investigation for the WhatsApp Channel "${channelName}".
+    const questionUrls = extractUrlsFromText(question);
+    let interaction;
+
+    try {
+      interaction = await callWithRetry(() =>
+        ai.interactions.create({
+          model: MODEL,
+          store: false,
+          tools: [{ type: "google_search" }],
+          generation_config: { thinking_level: "medium" },
+          input: `You are continuing an OSINT web investigation for the WhatsApp Channel "${channelName}".
 
 Existing investigation context:
 ${contextSummary}
@@ -1144,7 +1332,25 @@ User's follow-up investigation question:
 
 Search the web thoroughly to answer using strictly verified, publicly available information. Never fabricate private phone numbers, emails, or identities. Cite the source websites clearly in your explanation.
 ${langHint}`,
-    });
+        })
+      );
+    } catch (searchErr) {
+      if (isQuotaError(searchErr) && questionUrls.length > 0) {
+        interaction = await callWithRetry(() =>
+          ai.interactions.create({
+            model: MODEL,
+            store: false,
+            tools: [{ type: "url_context" }],
+            generation_config: { thinking_level: "medium" },
+            input: `Inspect the provided URLs (${questionUrls.join(", ")}) to answer this follow-up OSINT question for "${channelName}": "${question}".
+Context: ${contextSummary}
+Stay strictly factual and grounded. ${langHint}`,
+          })
+        );
+      } else {
+        throw searchErr;
+      }
+    }
 
     const data = extractQueriesAndSources(interaction, "followup");
     res.json({
@@ -1159,7 +1365,10 @@ ${langHint}`,
       createdAt: new Date().toISOString(),
     });
   } catch (err) {
-    console.error("Follow-up error:", err);
+    const info = extractRawErrorInfo(err);
+    console.error(
+      `Follow-up error (status=${info.statusCode ?? "unknown"}): ${truncateText(info.message, 220)}`
+    );
     const parsed = parseApiError(err, language);
     res.status(parsed.status).json({ error: parsed.message });
   }

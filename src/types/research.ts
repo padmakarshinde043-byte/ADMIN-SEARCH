@@ -133,6 +133,7 @@ export interface ResearchDossier {
   searchQueries: string[];
   allSources: GroundedSource[];
   followUps?: FollowUpEntry[];
+  warnings?: string[];
 }
 
 export interface FollowUpEntry {
@@ -158,6 +159,7 @@ export interface ResearchSSEEvent {
     | 'clues'
     | 'query'
     | 'source'
+    | 'warning'
     | 'complete'
     | 'error';
   stage?: ProgressStage['key'];
@@ -167,6 +169,7 @@ export interface ResearchSSEEvent {
   clues?: ExtractedClues;
   query?: string;
   source?: GroundedSource;
+  warning?: string;
   dossier?: ResearchDossier;
   error?: string;
 }

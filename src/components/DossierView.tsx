@@ -132,6 +132,18 @@ export function DossierView({
 
   return (
     <article className="max-w-5xl mx-auto w-full space-y-6">
+      {/* Warning Notices (e.g., search quota fallback) */}
+      {dossier.warnings && dossier.warnings.length > 0 && (
+        <div
+          role="status"
+          className="bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl px-5 py-4 text-xs sm:text-sm leading-relaxed space-y-1.5"
+        >
+          {dossier.warnings.map((w, idx) => (
+            <p key={idx}>{w}</p>
+          ))}
+        </div>
+      )}
+
       {/* Header Card */}
       <div className="bg-white border border-[#E2E8F0] rounded-xl p-5 sm:p-7">
         <div className="flex flex-col lg:flex-row lg:items-start lg:justify-between gap-5">

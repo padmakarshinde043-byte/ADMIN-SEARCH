@@ -217,8 +217,13 @@ export default function App() {
               setLiveSources((prev) =>
                 prev.some((item) => item.url === src.url) ? prev : [...prev, src]
               );
+            } else if (event.type === 'warning' && event.warning) {
+              setErrorMsg(event.warning);
             } else if (event.type === 'complete' && event.dossier) {
               const finished = event.dossier;
+              if (finished.warnings && finished.warnings.length > 0) {
+                setErrorMsg('');
+              }
               setActiveDossier(finished);
               setHistory((prev) => [
                 finished,
