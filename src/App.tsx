@@ -91,7 +91,7 @@ function loadHistory(): ResearchDossier[] {
 }
 
 export default function App() {
-  const [language, setLanguage] = useState<Language>('mr');
+  const [language] = useState<Language>('en');
   const [viewMode, setViewMode] = useState<ViewMode>('investigate');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -102,7 +102,7 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
   const [stages, setStages] = useState<ProgressStage[]>(() =>
-    createInitialStages('mr')
+    createInitialStages('en')
   );
   const [liveClues, setLiveClues] = useState<ExtractedClues | null>(null);
   const [liveQueries, setLiveQueries] = useState<string[]>([]);
@@ -511,10 +511,10 @@ export default function App() {
         <div className="shrink-0">
           <button
             type="button"
-            onClick={() => setLanguage((l) => (l === 'mr' ? 'en' : 'mr'))}
-            className="px-3.5 py-1.5 text-xs font-semibold text-[#0F172A] border border-[#CBD5E1] hover:bg-[#F8FAFC] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={handleNewResearch}
+            className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#0D5F59] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {t.langToggle}
+            {t.newResearch}
           </button>
         </div>
       </header>

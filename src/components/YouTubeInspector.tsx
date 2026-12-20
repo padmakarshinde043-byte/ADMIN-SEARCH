@@ -302,7 +302,7 @@ export function YouTubeInspector({
               type="text"
               value={ytInput}
               onChange={(e) => setYtInput(e.target.value)}
-              placeholder="उदा. @Lokmat किंवा https://www.youtube.com/@Lokmat"
+              placeholder="e.g. @Lokmat or https://www.youtube.com/@Lokmat"
               disabled={ytLoading}
               className="flex-1 px-4 py-2.5 text-sm font-mono text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg placeholder:text-[#94A3B8] placeholder:font-sans focus:bg-white focus:border-[#0F766E]"
             />
@@ -613,7 +613,7 @@ export function YouTubeInspector({
             type="text"
             value={domainInput}
             onChange={(e) => setDomainInput(e.target.value)}
-            placeholder="उदा. lokmat.com"
+            placeholder="e.g. lokmat.com"
             disabled={domainLoading}
             className="flex-1 px-4 py-2.5 text-sm font-mono text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg placeholder:text-[#94A3B8] placeholder:font-sans focus:bg-white focus:border-[#0F766E]"
           />

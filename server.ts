@@ -799,7 +799,7 @@ app.post("/api/research", (req, res) => {
   const channelQuery = truncateText(body?.channelQuery, 400);
   const extraHints = truncateText(body?.extraHints, 600);
   const region = truncateText(body?.region, 100);
-  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+  const language: "mr" | "en" = body?.language === "mr" ? "mr" : "en";
   const depth: "standard" | "deep" =
     body?.depth === "standard" ? "standard" : "deep";
   const screenshot = sanitizeBase64(body?.screenshot);
@@ -1888,7 +1888,7 @@ app.post("/api/followup", async (req, res) => {
   const question = truncateText(body?.question, 500);
   const channelName = truncateText(body?.channelName, 160);
   const contextSummary = truncateText(body?.contextSummary, 3000);
-  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+  const language: "mr" | "en" = body?.language === "mr" ? "mr" : "en";
 
   if (!question) {
     res.status(400).json({
@@ -2243,7 +2243,7 @@ app.post("/api/youtube-inspect", async (req, res) => {
   const targetHandles = Array.isArray(body?.targetHandles)
     ? body.targetHandles.map((h) => truncateText(h, 80)).filter(Boolean)
     : [];
-  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+  const language: "mr" | "en" = body?.language === "mr" ? "mr" : "en";
 
   const normalized = normalizeYouTubeUrl(rawChannel);
   if (!normalized && !manualPasteText) {
@@ -2466,7 +2466,7 @@ function normalizePublicDomain(rawInput: string): string | null {
 app.post("/api/domain-intel", async (req, res) => {
   const body = req.body as Record<string, unknown> | undefined;
   const domain = normalizePublicDomain(truncateText(body?.domain, 200));
-  const language: "mr" | "en" = body?.language === "en" ? "en" : "mr";
+  const language: "mr" | "en" = body?.language === "mr" ? "mr" : "en";
 
   if (!domain) {
     res.status(400).json({
