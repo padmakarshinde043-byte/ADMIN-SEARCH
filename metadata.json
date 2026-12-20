@@ -1,0 +1,6 @@
+{
+  "name": "शोधक — WhatsApp Channel Deep Research",
+  "description": "WhatsApp चॅनेलचे नाव किंवा स्क्रीनशॉट टाकून वेबवरील सार्वजनिक माहितीच्या आधारे अ‍ॅडमिन व संस्थेविषयी सखोल तपासणी करणारे वेब अ‍ॅप.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
